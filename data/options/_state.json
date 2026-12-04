@@ -1,1 +1,1 @@
-{"broad": {"date": "2026-12-04", "complete": false, "at": "2026-12-04T21:32:44Z", "universe": 2258, "attempted": 66, "written": 7, "skippedFresh": 1819, "notReached": 56}, "surfaceSweep": {"date": "2026-12-04", "repaired": {}}}
+{"broad": {"date": "2026-12-04", "complete": true, "at": "2026-12-04T21:35:10Z", "universe": 2258, "attempted": 115, "written": 39, "skippedFresh": 1826, "notReached": 0}, "surfaceSweep": {"date": "2026-12-04", "repaired": {}}}
