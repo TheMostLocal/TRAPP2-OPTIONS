@@ -2,12 +2,16 @@
 No network: yfinance is stubbed; chains are synthesized with Black-76.
 z208: section 9 - no quotes, no volatility (Yahoo's placeholders, the write guard, the broad window, the surface repair,
 IV rank in IV points, the breadth without quote-less chains). z209: section 10 - the 30-day hole in the full ladder,
-dealer gamma (signs, one contract by hand, the flip between the walls, 0DTE after the close, the OI change)."""
+dealer gamma (signs, one contract by hand, the flip between the walls, 0DTE after the close, the OI change).
+z213: section 11 - NYSE sessions only (the calendar, session_of, the closed-day guard in main, the closed-day sweep of
+history / dealerHistory / surfaces, rows dated by their chain's session). The suite runs any day: OPTIONS_CLOSED_ANYWAY=1
+below keeps the guard out of sections 1-10, and section 10's dealer rows use fixed dates."""
 import sys, os, json, math, types, tempfile, shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "pipeline"))
 sys.modules.setdefault("yfinance", types.ModuleType("yfinance"))
 import fetch_options as fo
+os.environ["OPTIONS_CLOSED_ANYWAY"] = "1"     # z213: sections 1-10 run on any day (section 11 tests the guard itself)
 
 ok = fail = 0
 def T(name, cond):
@@ -374,19 +378,138 @@ T(f"dealer change on the common expiries only ({ch})", ch == {"callChgPct": roun
 tmp = tempfile.mkdtemp()
 fo.DATA_DIR, fo.OPTIONS_DIR, fo.SURF_DIR = tmp, os.path.join(tmp, "options"), os.path.join(tmp, "surfaces")
 os.makedirs(fo.OPTIONS_DIR)
-nowiso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+now10 = _dt.datetime(2026, 12, 9, 18, 0, tzinfo=_dt.timezone.utc)                  # z213: fixed - Wed 13:00 ET
+nowiso = now10.strftime("%Y-%m-%dT%H:%M:%SZ")
 spyc = oi_chain(lambda k: 3000 if k >= 105 else 50, lambda k: 3000 if k <= 95 else 50, asof=nowiso); spyc["ticker"] = "SPY"
 json.dump(spyc, open(os.path.join(fo.OPTIONS_DIR, "SPY.json"), "w"))
-prior_day = (_dt.datetime.now(fo.ET).date() - _dt.timedelta(days=1)).isoformat()
+prior_day = "2026-12-08"
 json.dump({"history": [], "dealerHistory": [{"d": prior_day, "sym": "SPY", "gex": 1, "flip": 100, "spot": 100, "callOI": 1, "putOI": 1,
                                              "byExpiry": {"2026-12-16": [40000, 50000]}}]}, open(os.path.join(fo.OPTIONS_DIR, "market.json"), "w"))
-_, _, mk11 = fo.build_outputs(fo.chain_files())
+_, _, mk11 = fo.build_outputs(fo.chain_files(), now=now10)
 dl = (mk11.get("dealer") or {}).get("SPY") or {}
 T(f"market.json dealer: SPY's gamma, flip, walls and the change vs the prior row ({dl.get('change')})",
   dl.get("gex") is not None and dl.get("flip") and (dl.get("change") or {}).get("prior") == prior_day and "byExpiry" not in dl)
 T("market.json dealerHistory: today's row added beside the prior one; the method said", len(mk11["dealerHistory"]) == 2 and "assumes dealers" in mk11["dealerMethod"])
 tie = fo.dealer_gamma(oi_chain(lambda k: 3000 if k >= 105 else 50, lambda k: 3000 if k <= 95 else 50))
 T(f"walls: a tie goes to the strike nearest the price ({tie['putWall']} / {tie['callWall']})", tie["putWall"] == 95 and tie["callWall"] == 105)
+shutil.rmtree(tmp)
+
+# 11. z213 - NYSE sessions only
+H = lambda y: sorted(d.isoformat() for d in fo.nyse_holidays(y))
+T(f"calendar 2026 = the NYSE's published list ({H(2026)})", H(2026) == ["2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
+  "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25"])
+T(f"calendar 2027: Good Friday 03-26, Juneteenth 06-18 (Sat -> Fri), July 4 -> 07-05, Christmas 12-24 ({H(2027)})",
+  H(2027) == ["2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18", "2027-07-05", "2027-09-06",
+              "2027-11-25", "2027-12-24"])
+T("calendar 2024 / 2025 / 2028 = the published lists (2028: a Saturday New Year is not observed)",
+  H(2024) == ["2024-01-01", "2024-01-15", "2024-02-19", "2024-03-29", "2024-05-27", "2024-06-19", "2024-07-04", "2024-09-02", "2024-11-28", "2024-12-25"]
+  and H(2025) == ["2025-01-01", "2025-01-20", "2025-02-17", "2025-04-18", "2025-05-26", "2025-06-19", "2025-07-04", "2025-09-01", "2025-11-27", "2025-12-25"]
+  and H(2028) == ["2028-01-17", "2028-02-21", "2028-04-14", "2028-05-29", "2028-06-19", "2028-07-04", "2028-09-04", "2028-11-23", "2028-12-25"])
+T("calendar: no Juneteenth before 2022; 2021-12-31 open (New Year 2022 fell on a Saturday)",
+  not any(d.month == 6 and d.day in (18, 19, 20) for d in fo.nyse_holidays(2021)) and fo.trading_day(_dt.date(2021, 12, 31)))
+T("closed_reason: Christmas Day / weekend / Christmas Eve (a half day) trades / Thanksgiving",
+  fo.closed_reason(_dt.date(2026, 12, 25)) == "Christmas Day" and fo.closed_reason(_dt.date(2026, 12, 26)) == "weekend"
+  and fo.closed_reason(_dt.date(2026, 12, 24)) is None and fo.closed_reason(_dt.date(2026, 11, 26)) == "Thanksgiving Day")
+fo.CLOSED_EXTRA.add("2025-01-09")
+T("OPTIONS_CLOSED_DATES: a one-off closure (2025-01-09, a national day of mourning)", not fo.trading_day(_dt.date(2025, 1, 9))
+  and "OPTIONS_CLOSED_DATES" in fo.closed_reason(_dt.date(2025, 1, 9)))
+fo.CLOSED_EXTRA.discard("2025-01-09")
+T("prev_trading_day: Mon 11-30 -> Fri 11-27; Mon 2027-01-18 (MLK) -> Fri 01-15; Sat 12-26 -> Thu 12-24",
+  fo.prev_trading_day(_dt.date(2026, 11, 30)) == _dt.date(2026, 11, 27) and fo.prev_trading_day(_dt.date(2027, 1, 19)) == _dt.date(2027, 1, 15)
+  and fo.prev_trading_day(_dt.date(2026, 12, 26)) == _dt.date(2026, 12, 24))
+SO = lambda x: (fo.session_of(x) or "").__str__()
+T("session_of: Fri 19:30 EST (00:30 UTC Sat) -> Friday; Fri 20:30 EDT -> Friday",
+  SO("2026-11-28T00:30:00Z") == "2026-11-27" and SO("2026-10-17T00:30:00Z") == "2026-10-16")
+T("session_of: Thanksgiving 13:00 ET -> 11-25; Mon 08:00 ET (pre-open) -> Fri 11-27; 09:30 ET sharp -> that day",
+  SO("2026-11-26T18:00:00Z") == "2026-11-25" and SO("2026-11-30T13:00:00Z") == "2026-11-27" and SO("2026-12-10T14:30:00Z") == "2026-12-10")
+T("session_of: Sat 12-26 -> Thu 12-24 (Christmas between); 2026-07-03 (July 4 observed) -> 07-02; microseconds + Z parse",
+  SO("2026-12-26T15:00:00Z") == "2026-12-24" and SO("2026-07-03T15:00:00Z") == "2026-07-02" and SO("2026-12-10T16:36:45.123456Z") == "2026-12-10")
+T("session_of: a bare date / junk / None -> None", fo.session_of("2026-12-10") is None and fo.session_of("soon") is None and fo.session_of(None) is None)
+
+# the closed-day surface fix - the live SPY shape (Saturday reads dated by UTC, Thanksgiving's)
+def snd(d, lvl=20.0):
+    g = [[None] * 9 for _ in fo.SURF_TENORS]
+    g[fo.SURF_TENORS.index(30)][fo.SURF_M.index(1.0)] = lvl
+    return {"date": d, "spot": 1, "iv": g}
+live = [snd(d, lv) for d, lv in (("2026-10-15", 14.62), ("2026-10-17", 15.16), ("2026-10-19", 14.68), ("2026-10-30", 16.72),
+                                  ("2026-10-31", 16.42), ("2026-11-25", 22.17), ("2026-11-26", 23.6), ("2026-11-27", 19.91))]
+fx, ch = fo.closed_day_fix(live)
+lv30 = lambda x: x["iv"][fo.SURF_TENORS.index(30)][fo.SURF_M.index(1.0)]
+T(f"closed-day fix (SPY's live dates): Sat 10-17 -> Fri 10-16 (its only read), Sat 10-31 = Friday's evening read -> replaces 10-30, "
+  f"Thanksgiving dropped ({ch})",
+  [(x["date"], lv30(x)) for x in fx] == [("2026-10-15", 14.62), ("2026-10-16", 15.16), ("2026-10-19", 14.68), ("2026-10-30", 16.42),
+                                         ("2026-11-25", 22.17), ("2026-11-27", 19.91)]
+  and dict(ch) == {"2026-10-17": "moved to 2026-10-16 - its evening read, dated by UTC",
+                   "2026-10-31": "replaced 2026-10-30 - its evening read, dated by UTC",
+                   "2026-11-26": "dropped - Thanksgiving Day; 2026-11-25 has its own"})
+fx2, ch2 = fo.closed_day_fix([snd("2027-01-14"), snd("2027-01-16"), snd("2027-01-17"), snd("2027-01-18"), snd("2027-01-19")])
+T(f"closed-day fix: Sat + Sun + MLK Monday with no Friday read -> the first moves to Friday, the rest go ({ch2})",
+  [x["date"] for x in fx2] == ["2027-01-14", "2027-01-15", "2027-01-19"] and len(ch2) == 3)
+T("closed-day fix: a clean series is untouched (same objects, no changes)", fo.closed_day_fix(fx)[1] == [] and fo.closed_day_fix(fx)[0] == fx)
+fx3, ch3 = fo.closed_day_fix([snd("2026-12-24", 20.0), snd("2026-12-26", 30.0)])
+T(f"closed-day fix: the Saturday after Christmas (a Friday holiday) is a closed-day read, not an evening one -> dropped ({ch3})",
+  [(x["date"], lv30(x)) for x in fx3] == [("2026-12-24", 20.0)] and ch3 == [("2026-12-26", "dropped - weekend; 2026-12-24 has its own")])
+
+tmp = tempfile.mkdtemp()
+fo.DATA_DIR, fo.OPTIONS_DIR, fo.SURF_DIR = tmp, os.path.join(tmp, "options"), os.path.join(tmp, "surfaces")
+os.makedirs(fo.OPTIONS_DIR); os.makedirs(fo.SURF_DIR)
+json.dump({"ticker": "SPY", "snapshots": live}, open(os.path.join(fo.SURF_DIR, "SPY.json"), "w"))
+fixed11 = fo.sweep_surfaces()
+T(f"surface sweep: the closed-day snapshots fixed once ({fixed11})", fixed11 == {"2026-10-17": 1, "2026-10-31": 1, "2026-11-26": 1}
+  and [x["date"] for x in json.load(open(os.path.join(fo.SURF_DIR, "SPY.json")))["snapshots"]][:2] == ["2026-10-15", "2026-10-16"]
+  and fo.sweep_surfaces() == {})
+# a new snapshot takes its chain's session, not its UTC date
+real_cms, real_qq = fo.constant_maturity_surface, fo.quote_quality
+fo.constant_maturity_surface = lambda d: snd("x", 21.0)["iv"]
+fo.quote_quality = lambda d: 90.0
+fo.update_surface_history("EVE", {"ticker": "EVE", "spot": 50.0, "asOf": "2026-11-28T00:30:00.5Z"})        # Fri 19:30 EST
+fo.update_surface_history("EVE", {"ticker": "EVE", "spot": 51.0, "asOf": "2026-11-26T21:00:00Z"})          # Thanksgiving 16:00 ET
+ev = json.load(open(os.path.join(fo.SURF_DIR, "EVE.json")))["snapshots"]
+T(f"surface: a Friday 19:30 EST read is Friday's (was Saturday's by UTC); a holiday read fills Wednesday ({[(x['date'], x['spot']) for x in ev]})",
+  [(x["date"], x["spot"]) for x in ev] == [("2026-11-25", 51.0), ("2026-11-27", 50.0)])
+r2 = fo.update_surface_history("EVE", {"ticker": "EVE", "spot": 52.0, "asOf": "2026-11-26T22:00:00Z"})        # another holiday read
+fo.update_surface_history("EVE", {"ticker": "EVE", "spot": 53.0, "asOf": "2026-11-27T22:30:00Z"})               # Fri 17:30 ET, same day
+ev = json.load(open(os.path.join(fo.SURF_DIR, "EVE.json")))["snapshots"]
+T(f"surface: a late read never replaces a session's own; a same-day evening read does (latest wins) ({[(x['date'], x['spot']) for x in ev]})",
+  r2 is False and [(x["date"], x["spot"]) for x in ev] == [("2026-11-25", 51.0), ("2026-11-27", 53.0)])
+fo.constant_maturity_surface, fo.quote_quality = real_cms, real_qq
+
+# market.json: closed-day history / dealer rows out; a dealer row takes its chain's session
+spy = oi_chain(lambda k: 3000 if k >= 105 else 50, lambda k: 3000 if k <= 95 else 50, asof="2026-12-08T23:30:00Z")   # Tue 18:30 ET
+spy["ticker"] = "SPY"; json.dump(spy, open(os.path.join(fo.OPTIONS_DIR, "SPY.json"), "w"))
+row = lambda d, sym="SPY": {"d": d, "sym": sym, "gex": 1, "flip": 100, "spot": 100, "callOI": 1, "putOI": 1, "byExpiry": {"2026-12-16": [40000, 50000]}}
+json.dump({"history": [{"d": "2026-11-25", "br": 0.51, "n": 1964, "v": 2}, {"d": "2026-11-26", "br": 0.49, "n": 1505, "v": 2},
+                       {"d": "2026-11-28", "br": 0.48, "n": 9, "v": 2}, {"d": "2026-12-07", "br": 0.47, "n": 1600, "v": 2}],
+           "dealerHistory": [row("2026-11-26"), row("2026-11-26", "QQQ"), row("2026-12-07"), row("2026-12-08")]},
+          open(os.path.join(fo.OPTIONS_DIR, "market.json"), "w"))
+now11 = _dt.datetime(2026, 12, 9, 15, 0, tzinfo=_dt.timezone.utc)                                             # Wed 10:00 ET
+_, _, mk = fo.build_outputs(fo.chain_files(), now=now11)
+T(f"history: Thanksgiving's and a Saturday's rows out, the session's row added ({[h['d'] for h in mk['history']]})",
+  [h["d"] for h in mk["history"]] == ["2026-11-25", "2026-12-07", "2026-12-09"])
+dh = [(h["d"], h["sym"]) for h in mk["dealerHistory"]]
+T(f"dealerHistory: the 11-26 rows out; SPY's Tuesday-evening chain is Tuesday's row (replacing it, once), not Wednesday's ({dh})",
+  dh == [("2026-12-07", "SPY"), ("2026-12-08", "SPY")] and mk["dealer"]["SPY"]["session"] == "2026-12-08"
+  and (mk["dealer"]["SPY"].get("change") or {}).get("prior") == "2026-12-07")
+
+# main(): nothing happens on a closed day; a half day trades
+calls11 = []
+def fake11(t, r, tries=3, lite=False):
+    calls11.append(t); g, _ = synth_chain(ticker=t, dte=30); g["asOf"] = "2026-12-24T16:00:00Z"; return fo.parity_iv(g)
+fo.fetch_with_retry = fake11
+reads11 = []
+fo._read_universe = lambda: reads11.append(1) or ["AAA"]
+os.environ.pop("OPTIONS_CLOSED_ANYWAY", None)
+for f in os.listdir(fo.OPTIONS_DIR): os.remove(os.path.join(fo.OPTIONS_DIR, f))
+for when in (_dt.datetime(2026, 12, 25, 15, 0, tzinfo=_dt.timezone.utc), _dt.datetime(2026, 11, 26, 21, 30, tzinfo=_dt.timezone.utc),
+             _dt.datetime(2026, 12, 26, 15, 0, tzinfo=_dt.timezone.utc)):
+    fo.main(now=when)
+T("main on Christmas / Thanksgiving evening / a Saturday: no universe read, no fetch, no file written",
+  calls11 == [] and reads11 == [] and os.listdir(fo.OPTIONS_DIR) == [])
+fo.main(now=_dt.datetime(2026, 12, 24, 16, 0, tzinfo=_dt.timezone.utc))                                        # Christmas Eve 11:00 ET
+T(f"main on Christmas Eve (a 13:00 half day): it runs ({calls11})", calls11 == ["AAA"] and os.path.exists(os.path.join(fo.OPTIONS_DIR, "market.json")))
+calls11.clear(); os.environ["OPTIONS_CLOSED_ANYWAY"] = "1"
+fo.main(now=_dt.datetime(2026, 12, 25, 15, 0, tzinfo=_dt.timezone.utc))
+T("main: OPTIONS_CLOSED_ANYWAY=1 overrides", calls11 == ["AAA"])
 shutil.rmtree(tmp)
 print(f"\n{ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)
