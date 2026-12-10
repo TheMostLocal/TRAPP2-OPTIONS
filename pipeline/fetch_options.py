@@ -90,6 +90,21 @@ z209 - THE 30-DAY HOLE AND DEALER GAMMA.
     35 days), call / put OI by expiry. market.json "dealer" + "dealerHistory" (one row per symbol per day): the change
     in put / call open interest on the expiries both days hold - Yahoo's OI is the prior session's close (OCC), so the
     change is what the PRIOR session's trading did.
+z213 - NYSE SESSIONS ONLY. options_loop.sh checks Monday-Friday and broad_window_ok weekends, so on Thanksgiving (11-26)
+    the passes ran all day and wrote a session that never happened: a market.json history row (breadth 0.49, trend -0.30
+    vs -0.11 the day before), dealerHistory rows dated 11-26, and an 11-26 surface snapshot for every name (the evening
+    broad pass). Now (fetch_options.py only - the loop untouched, owner 11-25):
+    • a weekend, an NYSE holiday (TRAPP2-CORE's calendar, copied) or OPTIONS_CLOSED_DATES: nothing is fetched or rebuilt
+      (OPTIONS_CLOSED_ANYWAY=1 overrides) - the loop's passes that day are no-ops, no commit
+    • every daily row takes the SESSION its data belongs to (session_of): an ET date from 09:30 on a trading day, else the
+      previous trading day. A surface snapshot was dated by the chain's UTC date, so an evening read after 19:00 EST
+      landed on the next day (Friday evening -> Saturday: 10-17, 10-31, 11-07, 11-14 on SPY / QQQ / AAPL / MSFT); a dealer
+      row took the pass's date, not its chain's (DIA's 11-25 chain on 11-26)
+    • the closed-day sweep: history and dealerHistory rows dated on a closed day go (every pass); in the daily surface
+      sweep a Saturday snapshot after a trading Friday is that Friday's evening read (it becomes Friday's - latest wins),
+      any other closed-day snapshot fills its session's gap or goes; a late read never replaces a session's own. First
+      sweep on the 12-10 files: 1,321 of 1,650 surface files - 719 evening reads moved to their Friday, 436 replace
+      Friday's in-session read, 1,280 Thanksgiving snapshots dropped
 """
 import json
 import math
@@ -196,6 +211,131 @@ SURF_OUTLIER = 0.30                                               # a snapshot u
 META_FILES = {"manifest.json", "summary.json", "run_report.json", "market.json", "signals.json"}
 _TICKER_FILE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,14}\.json$")
 ET = ZoneInfo("America/New_York")
+# ---- NYSE calendar (z213) ----------------------------------------------------------------------------------------------
+# TRAPP2-CORE pipeline/append_intraday_snapshot.py's rules, copied (the project keeps ONE calendar: app.js, the bot, ontime
+# and the local runner carry the same; a check compares this copy with CORE's, 2000-2100): New Year's Day (a Saturday one
+# is not observed on Friday), MLK, Washington's Birthday, Good Friday, Memorial Day, Juneteenth (from 2022), Independence
+# Day, Labor Day, Thanksgiving, Christmas; Saturday -> Friday, Sunday -> Monday. Option chains change only in a session:
+# read on a weekend or a holiday, a chain is the last session's close.
+CLOSED_EXTRA = {x.strip() for x in os.environ.get("OPTIONS_CLOSED_DATES", "").split(",") if x.strip()}   # one-off closures
+
+
+def _easter(year):
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return datetime.date(year, month, day + 1)
+
+
+def _observed(d, allow_friday=True):
+    if d.weekday() == 5:                       # Saturday
+        return d - datetime.timedelta(days=1) if allow_friday else None
+    if d.weekday() == 6:                       # Sunday
+        return d + datetime.timedelta(days=1)
+    return d
+
+
+def _nth_weekday(year, month, weekday, nth):
+    d = datetime.date(year, month, 1)
+    d += datetime.timedelta(days=(weekday - d.weekday()) % 7)
+    return d + datetime.timedelta(days=7 * (nth - 1))
+
+
+def _last_weekday(year, month, weekday):
+    d = (datetime.date(year, 12, 31) if month == 12
+         else datetime.date(year, month + 1, 1) - datetime.timedelta(days=1))
+    return d - datetime.timedelta(days=(d.weekday() - weekday) % 7)
+
+
+_HOLIDAY_CACHE = {}
+
+
+def nyse_holidays(year):
+    """{date: name} - the NYSE's full-day closures in `year`."""
+    if year in _HOLIDAY_CACHE:
+        return _HOLIDAY_CACHE[year]
+    h = {}
+    ny = _observed(datetime.date(year, 1, 1), allow_friday=False)
+    if ny:
+        h[ny] = "New Year's Day"
+    h[_nth_weekday(year, 1, 0, 3)] = "Martin Luther King Jr. Day"
+    h[_nth_weekday(year, 2, 0, 3)] = "Washington's Birthday"
+    h[_easter(year) - datetime.timedelta(days=2)] = "Good Friday"
+    h[_last_weekday(year, 5, 0)] = "Memorial Day"
+    if year >= 2022:
+        h[_observed(datetime.date(year, 6, 19))] = "Juneteenth"
+    h[_observed(datetime.date(year, 7, 4))] = "Independence Day"
+    h[_nth_weekday(year, 9, 0, 1)] = "Labor Day"
+    h[_nth_weekday(year, 11, 3, 4)] = "Thanksgiving Day"
+    h[_observed(datetime.date(year, 12, 25))] = "Christmas Day"
+    _HOLIDAY_CACHE[year] = h
+    return h
+
+
+def closed_reason(d):
+    """None on an NYSE trading day; else why it is closed ("weekend", the holiday's name, a one-off closure)."""
+    if d.isoformat() in CLOSED_EXTRA:
+        return "an exchange closure (OPTIONS_CLOSED_DATES)"
+    if d.weekday() >= 5:
+        return "weekend"
+    return nyse_holidays(d.year).get(d)
+
+
+def trading_day(d):
+    return closed_reason(d) is None
+
+
+def prev_trading_day(d):
+    """The last trading day BEFORE d."""
+    d -= datetime.timedelta(days=1)
+    while not trading_day(d):
+        d -= datetime.timedelta(days=1)
+    return d
+
+
+def _as_utc(ts):
+    """A datetime / ISO timestamp -> an aware UTC datetime; None for a bare date or junk."""
+    if isinstance(ts, datetime.datetime):
+        return ts if ts.tzinfo else ts.replace(tzinfo=datetime.timezone.utc)
+    s = str(ts or "").strip()
+    if len(s) <= 10:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
+
+
+def session_of(ts):
+    """z213: the NYSE session a reading belongs to - its ET date when that is a trading day and the reading is from 09:30
+    on (the evening's after-close reads included); else the previous trading day (pre-market, a weekend, a holiday: the
+    last session's close). None when `ts` isn't a timestamp."""
+    dt = _as_utc(ts)
+    if dt is None:
+        return None
+    et = dt.astimezone(ET)
+    d = et.date()
+    if trading_day(d) and et.hour * 60 + et.minute >= 570:
+        return d
+    return prev_trading_day(d)
+
+
+def _on_trading_day(iso):
+    """A row's / snapshot's "d" or "date" is a trading day (an unreadable one is kept - never destroyed on a guess)."""
+    try:
+        return trading_day(datetime.date.fromisoformat(str(iso)[:10]))
+    except ValueError:
+        return True
+
+
 TIER_OF = {}       # z196: ticker -> "full" | "lite" (set by a broad universe read; anything else is full)
 SECTOR_OF = {}     # z196: ticker -> [sector, industry] from the books (broad read; cached in _sectors.json)
 
@@ -848,8 +988,35 @@ def clean_snapshots(snaps):
         [(snaps[i].get("date"), SURF_BAD_DAYS.get(snaps[i].get("date")) or "a one-day collapse that reversed") for i in sorted(drop)]
 
 
+def closed_day_fix(snaps):
+    """z213 -> (snaps, changes [(date, what)]). A snapshot dated on a closed day is the last session's close, read late:
+    • dated a Saturday right after a trading Friday: an evening read dated by its UTC day (19:00-20:00 EST, the broad
+      window's last hour) - it IS Friday's latest read, so it becomes Friday's snapshot (latest wins, as in any session;
+      Friday's in-session read goes)
+    • anything else - a holiday, a Sunday, the Saturday after a Friday holiday: read on the closed day itself (the time to
+      expiry counted from the wrong day) - it fills its session's gap, else it goes"""
+    by, changes = {}, []
+    for s in sorted(snaps, key=lambda x: str(x.get("date"))):
+        dte = s.get("date")
+        if _on_trading_day(dte):
+            by[dte] = s
+            continue
+        d = datetime.date.fromisoformat(str(dte)[:10])
+        prev = prev_trading_day(d).isoformat()
+        if d.weekday() == 5 and (d - datetime.timedelta(days=1)).isoformat() == prev:
+            changes.append((dte, f"{'replaced' if prev in by else 'moved to'} {prev} - its evening read, dated by UTC"))
+            by[prev] = dict(s, date=prev)
+        elif prev in by:
+            changes.append((dte, f"dropped - {closed_reason(d)}; {prev} has its own"))
+        else:
+            changes.append((dte, f"moved to {prev} - {closed_reason(d)}"))
+            by[prev] = dict(s, date=prev)
+    return sorted(by.values(), key=lambda x: str(x.get("date"))), changes
+
+
 def sweep_surfaces():
-    """z208: clean_snapshots over every surface file (the broad pass, once a day) -> {date: files repaired}."""
+    """z208: clean_snapshots over every surface file (the broad pass, once a day) -> {date: files repaired}.
+    z213: closed_day_fix first (weekend / holiday snapshots moved to their session or dropped)."""
     out = {}
     try:
         names = [f for f in os.listdir(SURF_DIR) if f.endswith(".json")]
@@ -862,13 +1029,14 @@ def sweep_surfaces():
                 h = json.load(fh)
         except Exception:
             continue
-        kept, dropped = clean_snapshots(h.get("snapshots") or [])
-        if not dropped:
+        moved, changed = closed_day_fix(h.get("snapshots") or [])
+        kept, dropped = clean_snapshots(moved)
+        if not dropped and not changed:
             continue
         h["snapshots"] = kept
         with open(p, "w") as fh:
             json.dump(h, fh, separators=(",", ":"))
-        for dte, _why in dropped:
+        for dte, _why in list(changed) + list(dropped):
             out[dte] = out.get(dte, 0) + 1
     return out
 
@@ -890,10 +1058,14 @@ def update_surface_history(ticker, d, keep=None):
             h = json.load(f)
     except Exception:
         h = {}
-    day = str(d.get("asOf") or datetime.datetime.utcnow().isoformat())[:10]
+    sess = session_of(d.get("asOf")) or session_of(datetime.datetime.now(datetime.timezone.utc))
+    day = sess.isoformat()                      # z213: the chain's SESSION (was its UTC date: 19:00+ EST read as tomorrow)
+    read = _as_utc(d.get("asOf"))
+    if read is not None and read.astimezone(ET).date() != sess and any(s.get("date") == day for s in (h.get("snapshots") or [])):
+        return False                            # z213: a late read (a holiday, a weekend, pre-open) fills a gap, never replaces
     snaps = [s for s in (h.get("snapshots") or []) if s.get("date") != day]   # one per day (latest wins)
     snaps.append({"date": day, "spot": d.get("spot"), "iv": grid})
-    snaps.sort(key=lambda s: s["date"])
+    snaps, _changed = closed_day_fix(snaps)
     snaps, _dropped = clean_snapshots(snaps)
     out = {"ticker": ticker, "moneyness": SURF_M, "tenorsDays": SURF_TENORS,
            "method": "constant-maturity; OTM smile (put/call average within ±2.5% of spot), total-variance across expiries; no extrapolation",
@@ -1347,9 +1519,10 @@ def build_outputs(have, now=None):
             prev = json.load(f) or {}
     except Exception:
         pass
-    day = now.astimezone(ET).date().isoformat()
+    day = (session_of(now) or now.astimezone(ET).date()).isoformat()   # z213: the session this read belongs to
     hist = [h for h in (prev.get("history") or []) if isinstance(h, dict) and h.get("d") != day
-            and not (_num(h.get("br")) and h["br"] < 0.05)]     # z208: a median 30-day IV under 5 % = a pass without quotes
+            and not (_num(h.get("br")) and h["br"] < 0.05)      # z208: a median 30-day IV under 5 % = a pass without quotes
+            and _on_trading_day(h.get("d"))]                    # z213: a row on a weekend / holiday never had a session
     for h in hist:
         if h.get("v") is None and h.get("ivr") is not None:
             h["ivr"] = None                                     # z208: IV rank compared a fraction with IV points - not a reading
@@ -1367,7 +1540,8 @@ def build_outputs(have, now=None):
                        "skewHighShare = 25-delta put minus call IV >= 6 pts; ivRankHighShare = IV rank >= 80 (needs 30 names with 20+ days); "
                        "noQuotes = fresh chains fetched with live quotes on under 20 % of contracts - left out (z208)."}
     # z209: dealer gamma for the index ETFs, and the day-over-day change in their open interest
-    dealer, dhist = {}, [h for h in (prev.get("dealerHistory") or []) if isinstance(h, dict) and h.get("d") and h.get("sym")]
+    dealer, dhist = {}, [h for h in (prev.get("dealerHistory") or []) if isinstance(h, dict) and h.get("d") and h.get("sym")
+                         and _on_trading_day(h.get("d"))]       # z213: closed-day rows out
     for t in DEALER_SYMS:
         try:
             with open(os.path.join(OPTIONS_DIR, f"{t}.json")) as f:
@@ -1384,10 +1558,12 @@ def build_outputs(have, now=None):
             g = None
         if not g:
             continue
-        older = sorted((h for h in dhist if h["sym"] == t and h["d"] < day), key=lambda h: h["d"])
-        dealer[t] = dict({k: v for k, v in g.items() if k != "byExpiry"}, change=dealer_change(g, older[-1]) if older else None)
-        dhist = [h for h in dhist if not (h["sym"] == t and h["d"] == day)]
-        dhist.append({"d": day, "sym": t, "gex": g["gex"], "flip": g["flip"], "spot": g["spot"], "callOI": g["callOI"],
+        cday = (session_of(d.get("asOf")) or session_of(now)).isoformat()   # z213: the row is its CHAIN's session
+        older = sorted((h for h in dhist if h["sym"] == t and h["d"] < cday), key=lambda h: h["d"])
+        dealer[t] = dict({k: v for k, v in g.items() if k != "byExpiry"}, change=dealer_change(g, older[-1]) if older else None,
+                         session=cday)
+        dhist = [h for h in dhist if not (h["sym"] == t and h["d"] == cday)]
+        dhist.append({"d": cday, "sym": t, "gex": g["gex"], "flip": g["flip"], "spot": g["spot"], "callOI": g["callOI"],
                       "putOI": g["putOI"], "byExpiry": g["byExpiry"]})
     dhist.sort(key=lambda h: (h["d"], h["sym"]))
     for t in DEALER_SYMS:                                    # byExpiry only where tomorrow's change needs it (the last 3 rows)
@@ -1444,7 +1620,15 @@ def _write_json(name, obj, compact=True):
         json.dump(obj, f, separators=(",", ":") if compact else None)
 
 
-def main():
+def main(now=None):
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    today = now.astimezone(ET).date()
+    closed = closed_reason(today)
+    if closed and os.environ.get("OPTIONS_CLOSED_ANYWAY") != "1":
+        # z213: Thanksgiving's passes wrote a session that never happened (history, dealer rows, ~2,300 surface snapshots)
+        print(f"NYSE closed today ({today:%a %Y-%m-%d}: {closed}) - no option session: nothing fetched, no history row, "
+              "the files on main untouched (OPTIONS_CLOSED_ANYWAY=1 overrides).")
+        return 0
     universe = _read_universe()
     if not universe:
         print("No options universe found (set OPTIONS_TICKERS or add data/options_universe.txt / data/tickers.txt).")
@@ -1453,8 +1637,6 @@ def main():
     os.makedirs(OPTIONS_DIR, exist_ok=True)
     tier = os.environ.get("OPTIONS_TIER", "core").lower()
     pinned_run = bool(os.environ.get("OPTIONS_TICKERS"))
-    now = datetime.datetime.now(datetime.timezone.utc)
-    today = now.astimezone(ET).date()
     if tier == "broad" and not pinned_run and not broad_window_ok(now) and os.environ.get("OPTIONS_BROAD_ANYTIME") != "1":
         # z208: overnight / pre-market Yahoo answers with no quotes (bid = ask = 0, placeholder IVs) - a broad pass then
         # would overwrite good chains and mark the day's pass done (0327 ET 11-24)
@@ -1580,7 +1762,7 @@ def main():
             report["surfacesRepaired"] = fixed
             st0["surfaceSweep"] = {"date": today.isoformat(), "repaired": fixed}
             _write_json("_state.json", st0, compact=False)
-            print("Surface sweep: " + (", ".join(f"{d} {n} dropped" for d, n in sorted(fixed.items())) or "nothing to drop"))
+            print("Surface sweep: " + (", ".join(f"{d} {n} repaired" for d, n in sorted(fixed.items())) or "nothing to repair"))
         except Exception as e:
             print(f"  surface sweep failed: {e}")
     if tier == "broad" and not pinned_run and len(universe) >= 200:
@@ -1598,7 +1780,7 @@ def main():
     # and the bot read without loading every chain. z196: + signals.json and market.json (the market read, breadth).
     have = chain_files()
     _write_json("manifest.json", {"asOf": _now_iso(), "tickers": have, "count": len(have)}, compact=False)
-    summ, signals, market = build_outputs(have)
+    summ, signals, market = build_outputs(have, now=now)
     _write_json("summary.json", {"asOf": _now_iso(), "tickers": summ})
     _write_json("signals.json", signals)
     _write_json("market.json", market)
