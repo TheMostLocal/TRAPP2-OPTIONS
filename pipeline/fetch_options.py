@@ -1326,7 +1326,10 @@ def app_signal(d):
     """The app's extractOptionsSignal (app.js) / the bot's extract_options_signal, on one chain: ATM IV of the 20-60
     day expiry (else the nearest), ATM put - call IV, near - far (>= 100 days) IV, and the signed ivSignal from the same
     anchors (IV > 45% rich -> negative, < 22% calm -> mildly positive; skew >= 5 pts and backwardation > 5 pts lean
-    negative). Uses Yahoo's iv like the app. -> dict or None."""
+    negative). Uses Yahoo's iv like the app. -> dict or None.
+    z240 SR-F4: these are the BOT's inputs and stay as they are (its thresholds were set on them). Their 'skew' is the
+    ATM put - call gap and their term is near - far - not the 25-delta skew / 90 - 30 term the app shows (summary.json,
+    breadth): the app no longer labels them as skew. Moving the bot to the shown convention is the owner's call."""
     exps = d.get("expiries") or []
     spot = d.get("spot")
     if not exps or not spot:
@@ -1421,12 +1424,22 @@ def _age_days(iso, now):
         return 1e9
 
 
+SKEW_SANE = 0.30          # z240 SR-F4: a 25-delta skew beyond 30 pts is a quote problem (IBN 153.9 pp), not a reading
+
+
 def breadth_stats(items):
     """Universe breadth from per-name summaries: items [{summ, coi, poi}]. The early-warning engine's options input -
-    how many names price stress (inverted term structure, IV at the top of its range, downside skew, put demand)."""
+    how many names price stress (inverted term structure, IV at the top of its range, downside skew, put demand).
+    z240 SR-F4 (site review addenda 15 / 44 / 55 / 59 / 61 / 71 / 74): ONE convention for what the app SHOWS - skew =
+    the 25-delta put IV minus the 25-delta call IV (+ = puts richer), term = the 90-day minus the 30-day ATM IV (+ =
+    normal, - = inverted) - the OPTIONS READ card's (summarize_chain). medianTerm and heaviestSkew25 (the leaders,
+    a skew beyond SKEW_SANE left out and counted in skew25Suspect) replace the app-signal figures on the Market
+    Options card. appSignal / signals.json (the bot's ATM put - call gap, near - far term) are unchanged."""
     ss = [it["summ"] for it in items if it.get("summ")]
     if not ss:
         return None
+    sk = [(it.get("t"), it["summ"].get("skew25")) for it in items if it.get("summ") and _num(it["summ"].get("skew25"))]
+    sane = sorted([(t, v) for t, v in sk if abs(v) <= SKEW_SANE and t], key=lambda x: -x[1])
     ranks = [((s.get("ivRank") or {}).get("rank")) for s in ss]
     ranks = [x for x in ranks if _num(x)]
     coi = sum(it.get("coi") or 0 for it in items)
@@ -1447,7 +1460,10 @@ def breadth_stats(items):
             "ivRankHighShare": round(sum(1 for x in ranks if x >= 80) / len(ranks), 4) if len(ranks) >= 30 else None,
             "ivRankN": len(ranks),
             "putCallOI": round(poi / coi, 3) if coi else None,
-            "unusualNames": un, "unusualPutLedShare": round(up / un, 4) if un else None}
+            "unusualNames": un, "unusualPutLedShare": round(up / un, 4) if un else None,
+            "medianTerm": _rnd(_median([s.get("termSlope") for s in ss]), 4),
+            "heaviestSkew25": [{"ticker": t, "skew25": round(v, 4)} for t, v in sane[:6]],
+            "skew25Suspect": sum(1 for _, v in sk if abs(v) > SKEW_SANE)}
 
 
 def _rnd(v, k):
@@ -1511,7 +1527,7 @@ def build_outputs(have, now=None):
             by.setdefault(it["sector"], []).append(it)
     sec = {k: dict(breadth_stats(v) or {}, n=len(v)) for k, v in sorted(by.items()) if len(v) >= 5}
     for k in sec:
-        for drop in ("unusualNames", "ivRankN"):
+        for drop in ("unusualNames", "ivRankN", "heaviestSkew25", "skew25Suspect"):
             sec[k].pop(drop, None)
     prev = {}
     try:
@@ -1538,6 +1554,9 @@ def build_outputs(have, now=None):
               "notes": "appSignal = the app's market options read (index ETFs + full-ladder names, chains <= 5 days old); "
                        "breadth / sectors = every fresh chain; invertedShare = 90-day minus 30-day ATM IV below -1 pt; "
                        "skewHighShare = 25-delta put minus call IV >= 6 pts; ivRankHighShare = IV rank >= 80 (needs 30 names with 20+ days); "
+                       "z240: medianTerm / heaviestSkew25 use the same convention as summary.json (skew = 25-delta put minus call, "
+                       "+ = puts richer; term = 90-day minus 30-day ATM IV, + = normal); appSignal.avgSkew / avgTermSlope are the bot's "
+                       "inputs (ATM put minus call; near minus far, + = backwardation) - a different measure; "
                        "noQuotes = fresh chains fetched with live quotes on under 20 % of contracts - left out (z208)."}
     # z209: dealer gamma for the index ETFs, and the day-over-day change in their open interest
     dealer, dhist = {}, [h for h in (prev.get("dealerHistory") or []) if isinstance(h, dict) and h.get("d") and h.get("sym")
