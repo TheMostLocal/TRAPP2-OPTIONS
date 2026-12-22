@@ -653,7 +653,14 @@ def _row(opt_type, rec, S, T, r):
     last = _safe(rec.get("lastPrice"), 0.0)
     bid = _safe(rec.get("bid"), 0.0)
     ask = _safe(rec.get("ask"), 0.0)
-    mid = round((bid + ask) / 2.0, 4) if (bid or ask) else last
+    # z250: a mid exists only for a two-sided market (bid > 0, ask >= bid). Before, a one-sided quote averaged its missing
+    # side as 0 - A's Jan-2027 180 call at 0950 ET 11-09 had no bid and an ask near 11.2, so its "mid" read 5.60, the bot
+    # took that for the contract's value, stopped out at -61 % and booked the exit at 5.60 with no bid to sell into. A
+    # one-sided contract now carries mid None and oneSided ("ask" / "bid" - the side that is there); `last` stays as the
+    # last trade. Readers already fall back: the app (o.mid || o.last), the bot (no mid -> its model).
+    two_sided = bid > 0 and ask > 0 and ask >= bid
+    mid = round((bid + ask) / 2.0, 4) if two_sided else None
+    one_sided = None if two_sided else ("ask" if ask > 0 and bid <= 0 else ("bid" if bid > 0 and ask <= 0 else None))
     iv = yahoo_iv({"iv": _safe(rec.get("impliedVolatility"), 0.0), "bid": bid, "ask": ask}) or 0.0   # z208: no quote, no IV
     vol = int(_safe(rec.get("volume"), 0) or 0)
     oi = int(_safe(rec.get("openInterest"), 0) or 0)
@@ -675,6 +682,7 @@ def _row(opt_type, rec, S, T, r):
         "bid": round(bid, 4),
         "ask": round(ask, 4),
         "mid": mid,
+        **({"oneSided": one_sided} if one_sided else {}),
         "volume": vol,
         "openInterest": oi,
         "iv": round(iv, 4) if iv else None,
