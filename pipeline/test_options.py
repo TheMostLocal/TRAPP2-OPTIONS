@@ -530,6 +530,26 @@ T(f"one chain, both reads: the shown skew is the 25-delta put minus call (+{s12[
   f"month is richer ({s12['termSlope']}); the bot's app signal keeps its own measures ({a12})",
   s12["skew25"] > 0.03 and s12["termSlope"] < 0 and a12 is not None)
 
+# 13. z250 - no mid without a two-sided market. A 11-09 0950 ET: the Jan-2027 180 call had no bid and an ask near 11.20;
+#     the old mid averaged the missing bid as 0 -> 5.60, the bot stopped out on it and "sold" at 5.60 into no bid.
+r13 = fo._row("call", {"strike": 180, "lastPrice": 9.8, "bid": 0, "ask": 11.2, "impliedVolatility": 0.41, "volume": 0, "openInterest": 300},
+              176.13, 67 / 365, 0.04)
+T(f"_row: ask only (bid 0, ask 11.20) -> no mid, oneSided 'ask', the last trade kept ({r13['mid']}, {r13.get('oneSided')}, {r13['last']})",
+  r13["mid"] is None and r13.get("oneSided") == "ask" and r13["last"] == 9.8 and r13["bid"] == 0 and r13["ask"] == 11.2)
+r13b = fo._row("put", {"strike": 50, "lastPrice": 1.2, "bid": 0.9, "ask": 0, "impliedVolatility": 0.3, "volume": 3, "openInterest": 300},
+               52.0, 30 / 365, 0.04)
+T(f"_row: bid only -> no mid, oneSided 'bid' ({r13b['mid']}, {r13b.get('oneSided')})", r13b["mid"] is None and r13b.get("oneSided") == "bid")
+r13c = fo._row("call", {"strike": 100, "lastPrice": 2.5, "bid": 2.4, "ask": 2.6, "impliedVolatility": 0.25, "volume": 5, "openInterest": 500},
+               100.0, 30 / 365, 0.04)
+T(f"_row: two-sided -> mid (2.40 / 2.60 -> {r13c['mid']}), no oneSided", r13c["mid"] == 2.5 and "oneSided" not in r13c)
+r13d = fo._row("call", {"strike": 100, "lastPrice": 2.5, "bid": 2.7, "ask": 2.6, "impliedVolatility": 0.25, "volume": 5, "openInterest": 500},
+               100.0, 30 / 365, 0.04)
+T(f"_row: a crossed quote (bid 2.70 > ask 2.60) -> no mid ({r13d['mid']})", r13d["mid"] is None)
+r13e = fo._row("call", {"strike": 100, "lastPrice": 2.5, "bid": 0, "ask": 0, "impliedVolatility": 0.25, "volume": 5, "openInterest": 500},
+               100.0, 30 / 365, 0.04)
+T(f"_row: no quote at all -> no mid (was the last trade), breakeven from the last trade ({r13e['mid']}, {r13e['breakeven']})",
+  r13e["mid"] is None and r13e["breakeven"] == 102.5 and "oneSided" not in r13e)
+
 
 shutil.rmtree(tmp)
 print(f"\n{ok} passed, {fail} failed")
