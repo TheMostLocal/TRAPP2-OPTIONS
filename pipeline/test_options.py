@@ -510,6 +510,27 @@ T(f"main on Christmas Eve (a 13:00 half day): it runs ({calls11})", calls11 == [
 calls11.clear(); os.environ["OPTIONS_CLOSED_ANYWAY"] = "1"
 fo.main(now=_dt.datetime(2026, 12, 25, 15, 0, tzinfo=_dt.timezone.utc))
 T("main: OPTIONS_CLOSED_ANYWAY=1 overrides", calls11 == ["AAA"])
+# 12. z240 SR-F4 - ONE convention for what the app shows: skew = 25-delta put minus call (+ = puts richer), term = 90-day minus
+#     30-day ATM IV (+ = normal). The breadth carries the median term and the skew leaders on that convention; a skew beyond
+#     30 pts is a quote problem (IBN 153.9 pp) - out of the leaders, counted. The bot's appSignal / signals.json unchanged.
+def _sum12(t, sk, ts):
+    return {"t": t, "summ": {"skew25": sk, "termSlope": ts, "atmIv30": 0.3}}
+b12 = fo.breadth_stats([_sum12("AAA", 0.04, 0.02), _sum12("BBB", 0.09, -0.03), _sum12("IBN", 1.539, 0.01),
+                        _sum12("CCC", -0.01, 0.05), _sum12("DDD", 0.06, None)])
+T(f"breadth: skew leaders on the shown convention, the 153.9-pt quote left out and counted ({b12.get('heaviestSkew25')}, {b12.get('skew25Suspect')})",
+  [x["ticker"] for x in b12["heaviestSkew25"]] == ["BBB", "DDD", "AAA", "CCC"] and b12["skew25Suspect"] == 1)
+T(f"breadth: median term on 90-day minus 30-day ({b12.get('medianTerm')})", b12["medianTerm"] == 0.015)
+dA, _ = synth_chain(dte=30, skew=0.5, sig=0.30)
+dB, _ = synth_chain(dte=91, skew=0.5, sig=0.24)
+dA["expiries"] += dB["expiries"]; dA["expiries"][1]["expiry"] = "2027-01-14"
+fo.parity_iv(dA)
+s12 = fo.summarize_chain(dA)
+a12 = fo.app_signal(dA)
+T(f"one chain, both reads: the shown skew is the 25-delta put minus call (+{s12['skew25']}) and term 90 - 30 is negative when the near "
+  f"month is richer ({s12['termSlope']}); the bot's app signal keeps its own measures ({a12})",
+  s12["skew25"] > 0.03 and s12["termSlope"] < 0 and a12 is not None)
+
+
 shutil.rmtree(tmp)
 print(f"\n{ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)
