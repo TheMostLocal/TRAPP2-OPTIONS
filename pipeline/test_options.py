@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "pipeline"))
 sys.modules.setdefault("yfinance", types.ModuleType("yfinance"))
 import fetch_options as fo
 os.environ["OPTIONS_CLOSED_ANYWAY"] = "1"     # z213: sections 1-10 run on any day (section 11 tests the guard itself)
+read_universe = fo._read_universe             # z380: the real one, for section 15 (the sections before it put their own in)
 
 ok = fail = 0
 def T(name, cond):
@@ -645,6 +646,36 @@ T("no put with a bid: no skew", fo.summarize_chain(bad, NOW13)["skew25"] is None
 b14 = fo.breadth_stats([{"t": "A", "summ": fo.summarize_chain(bad, NOW13)}, {"t": "B", "summ": s_in}, {"t": "C", "summ": dict(s_in, skew25=0.07)}])
 T(f"breadth: the share at 6 pts or more is of the names that have a skew, under its own name ({b14['skew6Share']} of {b14['skew25N']}, {b14['n']} names)",
   b14["skew6Share"] == 0.5 and b14["skew25N"] == 2 and b14["n"] == 3 and "skewHighShare" not in b14)
+
+# 15. z380: the chains the Trading Floor's traders hold or wait for join the session's passes
+import datetime as _dt15
+_get15, _dir15, _list15, tmp15 = fo._get_json, fo.OPTIONS_DIR, fo._read_list, tempfile.mkdtemp()
+fo.OPTIONS_DIR = tmp15
+fo._read_list = lambda name: ["SPY", "AAPL"] if name == "options_universe.txt" else []
+json.dump({"tickers": {"AAA": {"ladder": "full"}, "BBB": {"ladder": "lite"}, "AAPL": {"ladder": "full"}}}, open(os.path.join(tmp15, "summary.json"), "w"))
+today15 = _dt15.datetime.now(fo.ET).date()
+docs15 = {}
+fo._get_json = lambda url: docs15.get(url.split("TheMostLocal/")[1])
+BOT15 = {"trades": [{"ticker": "MSFT", "status": "open"}, {"ticker": "OLD", "status": "closed"}]}
+watch15 = lambda names, days=0: {"schema": "valuatio-floor-watch/v1", "date": (today15 - _dt15.timedelta(days=days)).isoformat(), "tickers": names}
+def uni15(watch, tier="core"):
+    docs15.clear(); docs15["TRAPP2-BOT/main/data/bot_training_data.json"] = BOT15
+    if watch is not None: docs15["TRAPP2-BOT/main/data/floor/watch.json"] = watch
+    os.environ["OPTIONS_TIER"] = tier; fo.TIER_OF.clear()
+    return read_universe()
+CORE15 = ["SPY", "AAPL", "MSFT"]
+T("no watch list: the core list is what it was", uni15(None) == CORE15 and fo.TIER_OF == {})
+T("the traders' chains come after it, each name once", uni15(watch15({"AAA": ["VIK"], "BBB": ["VON", "VITO"], "AAPL": ["VIK"]})) == CORE15 + ["AAA", "BBB"])
+T("a name keeps the ladder it has on file", fo.TIER_OF == {"BBB": "lite"})
+T("held over a weekend: still read; a list from last week: not", uni15(watch15({"AAA": ["VIK"]}, 4)) == CORE15 + ["AAA"] and uni15(watch15({"AAA": ["VIK"]}, 8)) == CORE15)
+T("a file that isn't a watch list adds nothing", all(uni15(w) == CORE15 for w in ([], {"tickers": ["AAA"]}, {"date": "x", "tickers": {"AAA": []}}, watch15(["AAA"]), {"date": today15.isoformat()})))
+T("only symbols, and at most FLOOR_WATCH_MAX of them", uni15(watch15({"../X": [], "^VIX": [], "BTC-USD": [], "GLEN.L": [], "OK": []})) == CORE15 + ["OK"]
+  and len(uni15(watch15({f"N{i:03d}": [] for i in range(90)}))) == 3 + fo.FLOOR_WATCH_MAX)
+fo._book_universe, _book15 = (lambda: [("AAA", 2.0), ("BBB", 1.0)]), fo._book_universe
+fo.FULL_TOP_N, _full15 = 0, fo.FULL_TOP_N
+T("a broad pass doesn't read it: the evening's ladders are what they were", uni15(watch15({"BBB": ["VON"]}), "broad") == CORE15 + ["AAA", "BBB"] and fo.TIER_OF["BBB"] == "lite")
+fo._get_json, fo.OPTIONS_DIR, fo._read_list, fo._book_universe, fo.FULL_TOP_N = _get15, _dir15, _list15, _book15, _full15
+os.environ.pop("OPTIONS_TIER", None); fo.TIER_OF.clear(); shutil.rmtree(tmp15)
 
 print(f"\n{ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)
