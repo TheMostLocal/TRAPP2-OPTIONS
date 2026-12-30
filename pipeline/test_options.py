@@ -4,7 +4,8 @@ z208: section 9 - no quotes, no volatility (Yahoo's placeholders, the write guar
 IV rank in IV points, the breadth without quote-less chains). z209: section 10 - the 30-day hole in the full ladder,
 dealer gamma (signs, one contract by hand, the flip between the walls, 0DTE after the close, the OI change).
 z213: section 11 - NYSE sessions only (the calendar, session_of, the closed-day guard in main, the closed-day sweep of
-history / dealerHistory / surfaces, rows dated by their chain's session). The suite runs any day: OPTIONS_CLOSED_ANYWAY=1
+history / dealerHistory / surfaces, rows dated by their chain's session). z347: section 14 - the skew from contracts with
+a real market, the expiry that is over, the Treasury's rate, the time left. The suite runs any day: OPTIONS_CLOSED_ANYWAY=1
 below keeps the guard out of sections 1-10, and section 10's dealer rows use fixed dates."""
 import sys, os, json, math, types, tempfile, shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,6 +59,7 @@ T(f"unusual activity finds the 5,000-lot (vol/OI {sm['unusual'][0]['volOi'] if s
 
 # 3. retries: transient errors retried then raised; no options -> None
 fo.time.sleep = lambda s: None
+_real_fetch_ticker = fo.fetch_ticker                      # z347: section 14 uses the real one
 calls_n = {"n": 0}
 def flaky(t, r):
     calls_n["n"] += 1
@@ -316,8 +318,8 @@ T(f"sweep: the file repaired once ({fixed})", fixed == {"2026-11-24": 1} and len
 json.dump({"history": [{"d": "2026-11-23", "br": 0.5147, "ivr": 0.0, "n": 1976}, {"d": "2026-11-24", "br": 0.0156, "n": 1971}]}, open(os.path.join(fo.OPTIONS_DIR, "market.json"), "w"))
 _, _, mk10 = fo.build_outputs(fo.chain_files())
 T(f"market.json history: the 11-24 row (median 30-day IV 1.6 %) dropped: {[h['d'] for h in mk10['history']]}", "2026-11-24" not in [h["d"] for h in mk10["history"]] and "2026-11-23" in [h["d"] for h in mk10["history"]])
-T("market.json history: an old row's IV-rank share (computed in the wrong units) blanked; today's row marked v2",
-  all(h.get("ivr") is None for h in mk10["history"] if h["d"] == "2026-11-23") and mk10["history"][-1].get("v") == 2)
+T("market.json history: an old row's IV-rank share (computed in the wrong units) blanked; today's row marked v3 (z347: the skew's new measure)",
+  all(h.get("ivr") is None for h in mk10["history"] if h["d"] == "2026-11-23") and mk10["history"][-1].get("v") == 3)
 sg10 = json.load(open(os.path.join(fo.OPTIONS_DIR, "signals.json"))) if os.path.exists(os.path.join(fo.OPTIONS_DIR, "signals.json")) else {"tickers": {}}
 _, sig10, _ = fo.build_outputs(fo.chain_files())
 T(f"signals.json: no row for a quote-less chain (NEWD), the live one kept (KEEP): {sorted(sig10['tickers'])}", "NEWD" not in sig10["tickers"] and "KEEP" in sig10["tickers"])
@@ -552,5 +554,97 @@ T(f"_row: no quote at all -> no mid (was the last trade), breakeven from the las
 
 
 shutil.rmtree(tmp)
+# 14. z347 - the skew from contracts with a real market, no expired expiry after the close, the Treasury's rate, the time left
+import datetime as _dt
+UTC = _dt.timezone.utc
+at_et = lambda y, mo, da, h, m=0: _dt.datetime(y, mo, da, h, m, tzinfo=fo.ET).astimezone(UTC)
+T("an expiry ends at 16:00 ET on its day", fo.expiry_live("2026-12-29", at_et(2026, 12, 29, 15, 59)) and not fo.expiry_live("2026-12-29", at_et(2026, 12, 29, 16)))
+T("... at 13:00 on a half day (Dec 24, the day after Thanksgiving, July 2 is a full day in 2026)", not fo.expiry_live("2026-12-24", at_et(2026, 12, 24, 13))
+  and not fo.expiry_live("2026-11-27", at_et(2026, 11, 27, 13, 5)) and fo.expiry_live("2026-07-02", at_et(2026, 7, 2, 15)))
+T("... after midnight UTC it is still the same New York day", fo.expiry_live("2026-12-30", _dt.datetime(2026, 12, 30, 2, 0, tzinfo=UTC)))
+T("a 1-day option at 10:00 ET has 1.25 days", abs(fo.years_left("2026-12-30", fo.quote_time(at_et(2026, 12, 29, 10))) * 365 - 1.25) < 1e-9)
+T("... read in the evening it has 1 day (the closing quotes)", abs(fo.years_left("2026-12-30", fo.quote_time(at_et(2026, 12, 29, 18))) * 365 - 1.0) < 1e-9)
+T("a Sunday read is Friday's close", fo.quote_time(at_et(2026, 12, 27, 12)) == at_et(2026, 12, 24, 13))   # Christmas Friday: Thursday's half day
+T("the monthly expiry: the third Friday, the Thursday when it is Juneteenth", [str(fo.monthly_expiry(*x)) for x in ((2027, 1), (2026, 6), (2027, 6), (2027, 3))]
+  == ["2027-01-15", "2026-06-18", "2027-06-17", "2027-03-19"])
+
+CURVE = {"tenors": ["1mo", "1.5mo", "2mo", "3mo", "4mo", "6mo", "1yr", "2yr", "3yr", "5yr", "7yr", "10yr", "20yr", "30yr"],
+         "rows": [["2026-12-28", 4.36, 4.45, 4.49, 4.5, 4.57, 4.64, 4.75, 4.85, 4.85, 4.87, 4.94, 5.04, 5.47, 5.44],
+                  ["2026-12-29", 4.34, 4.43, 4.45, 4.47, 4.57, 4.63, 4.75, 4.85, 4.86, 4.89, 4.97, 5.07, 5.49, 5.46]]}
+ry = fo.load_rates(_dt.date(2026, 12, 29), get=lambda u: CURVE)
+T(f"the Treasury's 3-month point, compounded continuously ({ry.headline:.5f})", abs(ry.headline - 2 * math.log(1 + 0.0447 / 2)) < 1e-12 and ry.date == "2026-12-29")
+T("... each expiry at its own maturity: 1 week = the 1-month point, 18 months between 1 and 2 years",
+  ry.at(7 / 365) == ry.at(1 / 12) and ry.at(1.0) < ry.at(1.5) < ry.at(2.0))
+rf = fo.load_rates(_dt.date(2026, 12, 29), get=lambda u: None)
+T(f"no curve: 4.0 %, and it says so ({rf.source})", rf.at(1) == 0.04 and "could not be read" in rf.source and rf.date is None)
+T("a curve weeks old is not today's", fo.load_rates(_dt.date(2027, 1, 20), get=lambda u: CURVE).date is None)
+
+class _Side:
+    def __init__(self, rows): self.rows = rows
+    def iterrows(self): return enumerate(self.rows)
+class _Chain:
+    def __init__(self, exp, S, sig, t):
+        F = S * math.exp((ry.at(t) - 0.01) * t)
+        def side(typ):
+            out = []
+            for K in range(int(S * 0.8), int(S * 1.2) + 1, 2):
+                p = fo._b76(typ, F, K, t, ry.at(t), sig + 0.4 * (1 - K / S))
+                out.append({"strike": float(K), "lastPrice": round(p, 4), "bid": round(p * 0.98, 4) if p > 0.02 else 0.0, "ask": round(p * 1.02, 4) + (0 if p > 0.02 else 0.05),
+                            "volume": 900 if K == S else 5, "openInterest": 100, "impliedVolatility": 0.9, "inTheMoney": False})
+            return _Side(out)
+        self.calls, self.puts = side("call"), side("put")
+class _Tk:
+    def __init__(self, t): self.options, self.fast_info = ["2026-12-29", "2026-12-30", "2027-01-15", "2027-01-29", "2027-02-19", "2027-06-17"], {"last_price": 100.0}
+    def option_chain(self, exp): return _Chain(exp, 100.0, 0.30, fo.years_left(exp, fo.quote_time(NOW13)))
+fo.yf.Ticker = _Tk
+fo.fetch_ticker = _real_fetch_ticker
+NOW13 = at_et(2026, 12, 29, 15, 30)
+c_in = fo.fetch_ticker("SYN", ry, now=NOW13)
+NOW13 = at_et(2026, 12, 29, 17, 30)
+c_out = fo.fetch_ticker("SYN", ry, now=NOW13)
+T("in the session today's expiry is fetched", [e["expiry"] for e in c_in["expiries"]][0] == "2026-12-29" and c_in["expiries"][0]["dte"] == 0)
+T("after the close it is not", [e["expiry"] for e in c_out["expiries"]][0] == "2026-12-30")
+T("... nor at 01:00 UTC, when the runner's date is already tomorrow: the days are New York's",
+  fo.fetch_ticker("SYN", ry, now=_dt.datetime(2026, 12, 30, 1, 0, tzinfo=UTC))["expiries"][0]["dte"] == 1)
+jan = [e for e in c_out["expiries"] if e["expiry"] == "2027-01-29"][0]
+T(f"each expiry keeps its time and rate (t {jan['t']}, r {jan['r']})", abs(jan["t"] * 365 - 31) < 0.01 and abs(jan["r"] - ry.at(jan["t"])) < 1e-5)
+T(f"the chain says where the rate came from ({c_out['rateSource']}, {c_out['rateDate']})", c_out["riskFreeRate"] == round(ry.headline, 4) and c_out["rateDate"] == "2026-12-29")
+T("the standard monthly is marked: Jan 15, Feb 19, June 17 (Juneteenth)", [e["expiry"] for e in c_out["expiries"] if e["monthly"]] == ["2027-01-15", "2027-02-19", "2027-06-17"])
+atm = [o for o in jan["calls"] if o["strike"] == 100.0][0]
+T(f"the mid IV comes back exact with the expiry's own time and rate ({atm['ivMid']} for 0.30)", abs(atm["ivMid"] - 0.30) < 0.003)
+
+s_in = fo.summarize_chain(c_in, NOW13)                       # fetched at 15:30, summed up at 17:30
+T("a chain fetched before the close is summed up without the expiry that is over", s_in["nearestExpiry"] == "2026-12-30" and s_in["expiries"] == len(c_in["expiries"]) - 1)
+T("... its unusual prints too", s_in["unusual"] and all(u["expiry"] != "2026-12-29" for u in s_in["unusual"]))
+T("... and put / call open interest", fo.chain_oi(c_in, NOW13)[0] == fo.chain_oi(c_in)[0] - sum(o["openInterest"] for o in c_in["expiries"][0]["calls"]))
+T("... it carries its session", s_in["session"] == "2026-12-29")
+true_skew = None
+F, t_, r_ = jan["forward"], jan["t"], jan["r"]
+def _iv25(typ):
+    lo, hi = (60.0, F) if typ == "put" else (F, 160.0)
+    for _ in range(80):
+        K = 0.5 * (lo + hi); v = 0.30 + 0.4 * (1 - K / 100)
+        d1 = (math.log(F / K) + 0.5 * v * v * t_) / (v * math.sqrt(t_)); dl = fo._norm_cdf(d1) if typ == "call" else 1 - fo._norm_cdf(d1)
+        if (dl > 0.25) == (typ == "put"): hi = K
+        else: lo = K
+    return 0.30 + 0.4 * (1 - K / 100)
+true_skew = _iv25("put") - _iv25("call")
+T(f"25-delta skew {s_in['skew25']} is the smile's own {true_skew:.4f}, though Yahoo's IV says 0.90 everywhere", abs(s_in["skew25"] - true_skew) < 0.002 and s_in["skewExpiry"] == "2027-01-29")
+T(f"... with what the quotes leave open ({s_in['skew25Err']})", 0 < s_in["skew25Err"] < 0.02)
+
+# XLRE, 12-29 as Yahoo had it (skew read +89.8 pts): the 47 call has no bid, the 50 put is in the money
+rows = lambda side: [dict(strike=k, bid=b, ask=a, iv=iv, delta=dl, volume=5, openInterest=50, mid=None) for k, b, a, iv, dl in side]
+xl = {"ticker": "XLRE", "spot": 44.875, "asOf": "2026-12-29T21:11:56Z", "riskFreeRate": 0.0442, "expiries": [{"expiry": "2027-01-15", "dte": 17,
+      "puts": rows([(38, 0, 5.0, 1.4355, -0.2427), (42, 0, 0.2, 0.2808, -0.1243), (43, 0.05, 0.2, 0.21, -0.1573), (44, 0.15, 0.3, 0.1641, -0.2655), (50, 4.6, 7.6, 0.6748, -0.7444)]),
+      "calls": rows([(35, 9.6, 11.0, 0.9121, 0.9147), (45, 0.35, 0.6, 0.166, 0.4969), (46, 0.1, 0.25, 0.1655, 0.2666), (47, 0, 0.3, 0.2539, 0.2168), (49, 0, 0.75, 0.5371, 0.2468)])}]}
+fo.parity_iv(xl)
+sx = fo.summarize_chain(xl, NOW13)
+T(f"XLRE's quotes: a skew of a few points or none, never 89.8 ({sx['skew25']})", sx["skew25"] is None or abs(sx["skew25"]) < 0.05)
+bad = json.loads(json.dumps(xl)); bad["expiries"][0]["puts"] = rows([(38, 0, 5.0, 1.4355, -0.2427), (42, 0, 0.2, 0.28, -0.12)])
+T("no put with a bid: no skew", fo.summarize_chain(bad, NOW13)["skew25"] is None)
+b14 = fo.breadth_stats([{"t": "A", "summ": fo.summarize_chain(bad, NOW13)}, {"t": "B", "summ": s_in}, {"t": "C", "summ": dict(s_in, skew25=0.07)}])
+T(f"breadth: the share at 6 pts or more is of the names that have a skew, under its own name ({b14['skew6Share']} of {b14['skew25N']}, {b14['n']} names)",
+  b14["skew6Share"] == 0.5 and b14["skew25N"] == 2 and b14["n"] == 3 and "skewHighShare" not in b14)
+
 print(f"\n{ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)
