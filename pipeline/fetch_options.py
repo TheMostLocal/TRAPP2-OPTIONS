@@ -207,7 +207,7 @@ def greeks(opt_type, S, K, T, r, sigma):
 OWNER = os.environ.get("GITHUB_REPOSITORY_OWNER") or "TheMostLocal"
 RAW = f"https://raw.githubusercontent.com/{OWNER}"
 # z196: the broad tier is the whole book universe; BROAD_TOP_N > 0 caps it (largest first), 0 = every name
-BOOKS = ("TRAPP2", "TRAPP2-1", "TRAPP2-2", "TRAPP2-3", "TRAPP2-4")
+BOOKS = ("TRAPP2", "TRAPP2-1", "TRAPP2-2", "TRAPP2-3", "TRAPP2-4", "TRAPP2-5", "TRAPP2-6")   # z377: + -5, -6 (TRAPP2-4 split in three)
 BROAD_TOP_N = int(os.environ.get("BROAD_TOP_N", "0"))
 FULL_TOP_N = int(os.environ.get("FULL_TOP_N", "400"))            # the largest N (+ the core list) keep the full ladder
 TAIL_MAX_EXPIRIES = int(os.environ.get("TAIL_MAX_EXPIRIES", "6"))  # lite ladder: the rest of the universe
@@ -461,7 +461,7 @@ def _rank_key(r):
 
 
 def _book_universe():
-    """z196: every optionable USD equity / ETF in the five books, largest first -> [(ticker, key)]. Also fills
+    """z196: every optionable USD equity / ETF in the seven books, largest first -> [(ticker, key)]. Also fills
     SECTOR_OF and caches it in data/options/_sectors.json for the intraday passes (market.json by sector)."""
     best = {}
     for book in BOOKS:
