@@ -201,7 +201,8 @@ def greeks(opt_type, S, K, T, r, sigma):
 # ---------- helpers ----------
 # ---- universe (TRAPP2-OPTIONS, z90) ------------------------------------------
 # OPTIONS_TICKERS (dispatch input)          -> exactly those tickers
-# OPTIONS_TIER=core  -> seed list + requests + portfolio holdings + open bot positions
+# OPTIONS_TIER=core  -> seed list + requests + portfolio holdings + open bot positions + (z380) the chains the Trading
+#                      Floor's traders hold or wait for
 # OPTIONS_TIER=broad -> core + the BROAD_TOP_N largest US-listed equities / ETFs
 #                      across the TRAPP2 / TRAPP2-2 / TRAPP2-3 books
 OWNER = os.environ.get("GITHUB_REPOSITORY_OWNER") or "TheMostLocal"
@@ -225,6 +226,8 @@ BROAD_WINDOW_ET = os.environ.get("BROAD_WINDOW_ET", "16:00-20:00")  # z208: when
 PLACEHOLDER_IV = {0.0625, 0.0313, 0.0312, 0.0156, 0.0078, 0.0039}   # Yahoo's no-quote IVs as stored (4 dp)
 SURF_BAD_DAYS = {"2026-11-24": "a pre-market broad pass with no live quotes (0327 ET; Yahoo's placeholder IVs)"}
 SURF_OUTLIER = 0.30                                               # a snapshot under 30 % of its reference level
+FLOOR_WATCH_MAX = int(os.environ.get("FLOOR_WATCH_MAX", "40"))      # z380: at most this many of the traders' chains a pass
+FLOOR_WATCH_DAYS = 7                                              # ... from a list at most this old (over a weekend or a holiday)
 META_FILES = {"manifest.json", "summary.json", "run_report.json", "market.json", "signals.json"}
 _TICKER_FILE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,14}\.json$")
 ET = ZoneInfo("America/New_York")
@@ -439,6 +442,11 @@ def _read_universe():
          if str(p.get("position", "")).lower() in ("long", "short", "buy to open", "sell to open")], "portfolio holdings")
     bot = _get_json(f"{RAW}/TRAPP2-BOT/main/data/bot_training_data.json") or {}
     add([t.get("ticker") for t in (bot.get("trades") or []) if t.get("status") == "open"], "open bot positions")
+    if os.environ.get("OPTIONS_TIER", "core").lower() != "broad":            # a broad pass has every name anyway
+        before = set(out)
+        add(_floor_watch(), "chains the floor's traders hold or wait for")
+        on_file = _ladders() if len(out) > len(before) else {}
+        TIER_OF.update({t: "lite" for t in out if t not in before and on_file.get(t) == "lite"})
     if os.environ.get("OPTIONS_TIER", "core").lower() == "broad":
         core = set(out)
         ranked = _book_universe()
@@ -450,6 +458,32 @@ def _read_universe():
         n_lite = sum(1 for v in TIER_OF.values() if v == "lite")
         print(f"  ladder: full {len(out) - n_lite} (core + the {FULL_TOP_N} largest) · lite {n_lite}")
     return out
+
+
+def _floor_watch(today=None):
+    """z380: the option chains the Trading Floor's traders hold a contract in or wait for (TRAPP2-BOT data/floor/watch.json,
+    written by the runner while one of them is switched on). They may only trade on a chain read in the session, at most 30
+    minutes ago, so a name outside the core list would never have one. No file, an old one or one that isn't a list of
+    symbols: nothing is added. A name keeps the ladder it has on file, so the market read (full-ladder names) stays the same
+    set of names."""
+    d = _get_json(f"{RAW}/TRAPP2-BOT/main/data/floor/watch.json")
+    names = d.get("tickers") if isinstance(d, dict) else None
+    try:
+        age = ((today or datetime.datetime.now(ET).date()) - datetime.date.fromisoformat(str(d.get("date"))[:10])).days
+    except (AttributeError, TypeError, ValueError):
+        return []
+    if not isinstance(names, dict) or not 0 <= age <= FLOOR_WATCH_DAYS:
+        return []
+    return [t for t in names if re.fullmatch(r"[A-Z][A-Z0-9\-]{0,9}", str(t))][:FLOOR_WATCH_MAX]
+
+
+def _ladders():
+    """{ticker: "full" | "lite"} of the chains on file, from the last summary."""
+    try:
+        with open(os.path.join(OPTIONS_DIR, "summary.json")) as f:
+            return {t: (s or {}).get("ladder") for t, s in ((json.load(f) or {}).get("tickers") or {}).items()}
+    except Exception:
+        return {}
 
 
 def _rank_key(r):

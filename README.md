@@ -15,7 +15,7 @@ Options chains for Valuatio, in their own repo, so 150+ tickers refreshed severa
 ## Universe
 | Tier | When | Tickers |
 |---|---|---|
-| core | 10:00 and 13:00 ET, Mon–Fri | Seed list + requests + portfolio holdings + open bot positions |
+| core | every 15 minutes, 09:35 to 16:05 ET, Mon–Fri | Seed list + requests + portfolio holdings + open bot positions + the chains the Trading Floor's traders hold or wait for (TRAPP2-BOT `data/floor/watch.json`, z380) |
 | broad | 16:30 ET, Mon–Fri | Core + the 150 largest US equities/ETFs in the TRAPP2 / -2 / -3 books |
 | dispatch | On demand | `tickers` input. The app's **Request options** button does this; the tickers are also appended to `requests.txt`. |
 
