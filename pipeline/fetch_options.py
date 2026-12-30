@@ -34,7 +34,7 @@ Design notes:
 Env (optional):
     OPTIONS_TICKERS   comma list to override the universe (else reads
                       data/options_universe.txt, else data/tickers.txt)
-    RISK_FREE_RATE    annualized decimal (else read from data/macro/DGS3MO, else 0.04)
+    RISK_FREE_RATE    annualized decimal for every expiry (else the U.S. Treasury's curve at each maturity, else 0.04)
     MAX_EXPIRIES      nearest expiries per ticker (default 4)
     STRIKE_PCT        ± strike window around spot (default 0.25 = ±25%)
     TIME_BUDGET_SEC   stop starting new tickers after this many seconds (default 2400)
@@ -105,6 +105,23 @@ z213 - NYSE SESSIONS ONLY. options_loop.sh checks Monday-Friday and broad_window
       any other closed-day snapshot fills its session's gap or goes; a late read never replaces a session's own. First
       sweep on the 12-10 files: 1,321 of 1,650 surface files - 719 evening reads moved to their Friday, 436 replace
       Friday's in-session read, 1,280 Thanksgiving snapshots dropped
+z347 - THE SKEW, THE EXPIRED EXPIRY, THE RATE (SR-175, SR-179, SR-191, SR-196; the review of 12-29).
+    • skew25 took the contract NEAREST a 25 delta, the delta read from Yahoo's IV: with no bid behind it (XLRE's Jan-15 47
+      call: bid 0, ask 0.30) that IV and that delta mean nothing, and the skew read +89.8 pts (AMZU +302; 151 of 1,272
+      names beyond 20 pts). Now both wings are out-of-the-money contracts with a real market (a bid, and a bid and an ask
+      that imply nearly the same volatility), each delta from the contract's own mid IV on the parity forward, and the IV is
+      interpolated between the two that bracket 25 delta. The expiry nearest 30 days (14-60) that has both wings is used
+      and named (skewExpiry), with what the quotes leave open (skew25Err); none -> no skew, not a guess
+    • an expiry is over at 16:00 ET on its day (13:00 on a half day): a pass after the close no longer fetches it, and the
+      summary (nearest expiry, max pain, unusual activity, put / call OI) reads only the expiries still trading NOW, on the
+      chains fetched earlier too. On 12-29 SPY's and QQQ's max pain and 24 of the unusual prints were the expired 12-29's
+    • the interest rate was a fixed 4.0 % (the DGS3MO file it looked for isn't in this repo). Each expiry now takes the
+      U.S. Treasury's par curve at its own maturity (TRAPP2-ANALYTICS data/macro/treasury_curve.json, as a continuous
+      rate); riskFreeRate = the 3-month point; rateSource / rateDate say where it came from, also when it is the fallback
+    • time to expiry runs from the quotes' own time to 16:00 ET on the expiry (e["t"], years) - it was whole days / 365: a
+      1-day option at 10:00 has 1.25 days, not 1 (its IV read 12 % too high)
+    • "monthly": the standard monthly, the third Friday - the Thursday when that Friday is a holiday (June 2026 and 2027:
+      Juneteenth). summary.json: each name's session, so a chain from an earlier session can be marked
 """
 import json
 import math
@@ -300,6 +317,44 @@ def prev_trading_day(d):
     return d
 
 
+def close_minute(d):
+    """Minutes after midnight ET when the session ends: 16:00, or 13:00 on the NYSE's half days (July 3, the day after
+    Thanksgiving, December 24 - when they are trading days)."""
+    half = ((d.month, d.day) in ((7, 3), (12, 24))
+            or (d.month == 11 and d == _nth_weekday(d.year, 11, 3, 4) + datetime.timedelta(days=1)))
+    return 13 * 60 if half and trading_day(d) else 16 * 60
+
+
+def _close_at(d):
+    m = close_minute(d)
+    return datetime.datetime(d.year, d.month, d.day, m // 60, m % 60, tzinfo=ET)
+
+
+def expiry_live(exp, now):
+    """z347: does the expiry still trade at `now`? It ends at its day's close; an unreadable date is not."""
+    try:
+        d = datetime.date.fromisoformat(str(exp)[:10])
+    except ValueError:
+        return False
+    return now < _close_at(d)
+
+
+def quote_time(now):
+    """z347: the time a chain read at `now` was quoted: now inside a session, else the last session's close (the evening
+    pass reads the closing quotes)."""
+    et = now.astimezone(ET)
+    d, m = et.date(), et.hour * 60 + et.minute
+    if trading_day(d) and m >= 570:
+        return et if m < close_minute(d) else _close_at(d)
+    return _close_at(prev_trading_day(d))
+
+
+def years_left(exp, at):
+    """z347: years from `at` to the expiry's close (never under half an hour)."""
+    d = datetime.date.fromisoformat(str(exp)[:10])
+    return max((_close_at(d) - at).total_seconds(), 1800.0) / (365.0 * 86400.0)
+
+
 def _as_utc(ts):
     """A datetime / ISO timestamp -> an aware UTC datetime; None for a bare date or junk."""
     if isinstance(ts, datetime.datetime):
@@ -482,26 +537,71 @@ def _noopt_skip(m, t, today):
         return False
 
 
-def _risk_free_rate():
+# ---- the interest rate (z347) ----------------------------------------------------------------------------------------
+FALLBACK_RATE = 0.04
+TREASURY_URL = f"{RAW}/TRAPP2-ANALYTICS/main/data/macro/treasury_curve.json"      # home.treasury.gov, each trading day ~15:45 ET
+TENOR_YEARS = {"1mo": 1 / 12, "1.5mo": 0.125, "2mo": 2 / 12, "3mo": 0.25, "4mo": 4 / 12, "6mo": 0.5, "1yr": 1.0, "2yr": 2.0,
+               "3yr": 3.0, "5yr": 5.0, "7yr": 7.0, "10yr": 10.0, "20yr": 20.0, "30yr": 30.0}
+RATE_MAX_AGE_D = 12                 # a curve older than this isn't today's: the fallback, said so
+
+
+def curve_points(doc, today):
+    """The newest day of treasury_curve.json -> (date, [(years, continuous rate)]) or (None, []). A par yield is quoted
+    bond-equivalent (twice a year): the same rate compounded continuously is 2 ln(1 + y / 2)."""
+    tenors, rows = (doc or {}).get("tenors") or [], (doc or {}).get("rows") or []
+    for row in reversed(rows):
+        try:
+            day = datetime.date.fromisoformat(str(row[0])[:10])
+        except (ValueError, IndexError, TypeError):
+            continue
+        if (today - day).days > RATE_MAX_AGE_D:
+            return None, []
+        pts = [(TENOR_YEARS[t], 2 * math.log(1 + v / 200.0)) for t, v in zip(tenors, row[1:])
+               if t in TENOR_YEARS and _safe(v) is not None and 0 <= v < 25]
+        if len(pts) >= 6:
+            return day.isoformat(), sorted(pts)
+    return None, []
+
+
+class Rates:
+    """One rate per expiry from the Treasury's curve, or one fixed rate for all of them."""
+    def __init__(self, points=(), date=None, fixed=None, why=""):
+        self.points, self.date, self.fixed, self.why = list(points), date, fixed, why
+
+    def at(self, years):
+        if not self.points:
+            return self.fixed if self.fixed is not None else FALLBACK_RATE
+        p = self.points
+        if years <= p[0][0]:
+            return p[0][1]
+        for (t0, r0), (t1, r1) in zip(p, p[1:]):
+            if years <= t1:
+                return r0 + (r1 - r0) * (years - t0) / (t1 - t0)
+        return p[-1][1]
+
+    @property
+    def headline(self):
+        return self.at(0.25)
+
+    @property
+    def source(self):
+        return ("U.S. Treasury par yield curve, at each expiry's maturity" if self.points
+                else f"fixed {self.at(0) * 100:.1f} %" + (f" ({self.why})" if self.why else ""))
+
+
+def load_rates(today, get=None):
     env = os.environ.get("RISK_FREE_RATE", "").strip()
     if env:
         try:
-            return float(env)
+            return Rates(fixed=float(env), why="set by RISK_FREE_RATE")
         except ValueError:
             pass
-    # Try the 3-month Treasury from the macro pipeline (DGS3MO is a percent).
-    p = os.path.join(DATA_DIR, "macro", "DGS3MO.json")
-    try:
-        with open(p) as f:
-            d = json.load(f)
-        obs = d.get("observations") or d.get("data") or []
-        if obs:
-            last = obs[-1]
-            val = last.get("value") if isinstance(last, dict) else last[1]
-            return float(val) / 100.0
-    except Exception:
-        pass
-    return 0.04
+    day, pts = curve_points((get or _get_json)(TREASURY_URL), today)
+    return Rates(pts, day) if pts else Rates(fixed=FALLBACK_RATE, why="the Treasury's curve could not be read")
+
+
+def _as_rates(r):
+    return r if isinstance(r, Rates) else Rates(fixed=float(r), why="given")
 
 
 def _is_friday(date_str):
@@ -521,10 +621,16 @@ def _safe(v, default=None):
         return default
 
 
+def monthly_expiry(year, month):
+    """The standard monthly expiry: the third Friday, or the trading day before when the NYSE is closed that Friday."""
+    d = _nth_weekday(year, month, 4, 3)
+    return d if trading_day(d) else prev_trading_day(d)
+
+
 def _third_friday(d):
-    """True if date d (datetime.date) is the third Friday of its month — the
-    standard 'monthly' option expiry."""
-    return d.weekday() == 4 and 15 <= d.day <= 21
+    """True if date d (datetime.date) is its month's standard 'monthly' option expiry (z347: the Thursday when the third
+    Friday is a holiday - Juneteenth 2026 and 2027, a Good Friday)."""
+    return d == monthly_expiry(d.year, d.month)
 
 
 def _select_lite(dated):
@@ -733,6 +839,12 @@ def _b76_iv(opt_type, price, F, K, T, r):
     return round(0.5 * (lo + hi), 4)
 
 
+def _exp_T(e):
+    """Years to expiry as the chain was quoted (z347: e["t"]; an older file: its whole days / 365)."""
+    t = e.get("t")
+    return t if isinstance(t, (int, float)) and t > 0 else max(e.get("dte") or 0, 0.5) / 365.0
+
+
 def _clean_mid(o):
     b, a = o.get("bid") or 0, o.get("ask") or 0
     if b <= 0 or a <= 0 or a < b:
@@ -743,11 +855,11 @@ def _clean_mid(o):
 
 def parity_iv(d):
     """Adds forward / impliedCarry per expiry and ivMid per option (in place)."""
-    S, r = d.get("spot"), d.get("riskFreeRate") or 0.0
+    S, r0 = d.get("spot"), d.get("riskFreeRate") or 0.0
     if not S:
         return d
     for e in d.get("expiries") or []:
-        T = max(e.get("dte") or 0, 0.5) / 365.0
+        T, r = _exp_T(e), e.get("r", r0)            # z347: the expiry's own time and rate
         calls = {o["strike"]: o for o in e.get("calls") or []}
         puts = {o["strike"]: o for o in e.get("puts") or []}
         fs = []
@@ -799,7 +911,10 @@ def fetch_with_retry(ticker, r, tries=3, lite=False):
     raise last
 
 
-def fetch_ticker(ticker, r, lite=False):
+def fetch_ticker(ticker, r, lite=False, now=None):
+    """r = the run's Rates (z347), or one number for every expiry."""
+    rates = _as_rates(r)
+    now = now or datetime.datetime.now(datetime.timezone.utc)
     tk = yf.Ticker(ticker)
     # Spot price.
     spot = None
@@ -824,7 +939,10 @@ def fetch_ticker(ticker, r, lite=False):
         raise FetchError(f"expiry list failed: {type(e).__name__}")
     if not expiries:
         return None                      # genuinely no listed options
-    today = datetime.date.today()
+    today, at = now.astimezone(ET).date(), quote_time(now)           # z347: New York's date (was the runner's, UTC)
+    expiries = [e for e in expiries if expiry_live(e, now)]            # z347: an expiry past its close is over
+    if not expiries:
+        return None
     chosen = _select_expiries(expiries, today, lite=lite)
     out_expiries = []
     for exp in chosen:
@@ -834,9 +952,8 @@ def fetch_ticker(ticker, r, lite=False):
             continue
         if dte < 0:
             continue  # expired — skip
-        T = max(dte, 0) / 365.0
-        if T <= 0:
-            T = 0.5 / 365.0  # same-day: tiny but nonzero so Greeks don't div0
+        T = years_left(exp, at)
+        r = rates.at(T)
         try:
             chain = tk.option_chain(exp)
         except Exception:
@@ -864,7 +981,8 @@ def fetch_ticker(ticker, r, lite=False):
                        else "monthly" if dte <= MONTHLY_MAX_DTE
                        else "leap")
             out_expiries.append({
-                "expiry": exp, "dte": dte, "isFriday": _is_friday(exp),
+                "expiry": exp, "dte": dte, "t": round(T, 6), "r": round(r, 5), "isFriday": _is_friday(exp),
+                "monthly": _third_friday(datetime.date.fromisoformat(exp)),
                 "bucket": _bucket, "isLeap": dte >= LEAP_MIN_DTE,
                 "calls": calls, "puts": puts,
             })
@@ -873,8 +991,8 @@ def fetch_ticker(ticker, r, lite=False):
     return parity_iv({
         "ticker": ticker,
         "spot": round(spot, 4),
-        "asOf": datetime.datetime.utcnow().isoformat() + "Z",
-        "riskFreeRate": round(r, 4),
+        "asOf": now.astimezone(datetime.timezone.utc).replace(tzinfo=None).isoformat() + "Z",
+        "riskFreeRate": round(rates.headline, 4), "rateSource": rates.source, "rateDate": rates.date,
         "ladder": "lite" if lite else "full",          # z196: lite = the long tail's shorter expiry ladder
         "expiries": out_expiries,
     })
@@ -936,7 +1054,7 @@ def constant_maturity_surface(d):
             continue
         pts = smile_points(e, S)
         if len(pts) >= 3:
-            exps.append((dte, pts))
+            exps.append((_exp_T(e) * 365.0, pts))               # z347: the days the IVs were solved with
     if len(exps) < 2:
         return None
     grid = []
@@ -1084,9 +1202,26 @@ def update_surface_history(ticker, d, keep=None):
 
 
 # ---- summary analytics (z114) -------------------------------------------------
-def _near_dte(d, target):
-    exps = [e for e in (d.get("expiries") or []) if (e.get("dte") or 0) >= 1]
-    return min(exps, key=lambda e: abs((e.get("dte") or 0) - target)) if exps else None
+def _dte(e, now=None):
+    """Days to the expiry from `now`'s New York date (z347: a chain fetched on an earlier day carries that day's count);
+    without `now`, as the chain says."""
+    if now is None:
+        return e.get("dte") or 0
+    try:
+        return (datetime.date.fromisoformat(str(e.get("expiry"))[:10]) - now.astimezone(ET).date()).days
+    except ValueError:
+        return e.get("dte") or 0
+
+
+def _live(d, now=None):
+    """The chain's expiries that still trade at `now` (every one of them without `now`)."""
+    exps = d.get("expiries") or []
+    return exps if now is None else [e for e in exps if expiry_live(e.get("expiry"), now)]
+
+
+def _near_dte(d, target, now=None):
+    exps = [e for e in _live(d, now) if _dte(e, now) >= 1]
+    return min(exps, key=lambda e: abs(_dte(e, now) - target)) if exps else None
 
 
 def _atm_iv(e, S):
@@ -1098,13 +1233,54 @@ def _atm_iv(e, S):
     return sum(ivs) / len(ivs) if ivs else None
 
 
-def _iv_at_delta(rows, target):
-    """IV of the contract whose delta is closest to `target` (e.g. -0.25 put)."""
-    rows = [o for o in rows if o.get("delta") is not None and _iv_of(o)]
-    if not rows:
-        return None, None
-    o = min(rows, key=lambda x: abs(x["delta"] - target))
-    return (_iv_of(o), o["delta"]) if abs(o["delta"] - target) <= 0.12 else (None, None)
+SKEW_DTE = (14, 60)                 # the expiries a "30-day" skew may be read on
+WING_GAP = 0.45                     # the two contracts around 25 delta may lie at most this far apart
+WING_HALF, WING_REL = 0.04, 0.10    # a quote counts when half its bid-ask gap, in volatility, is within 4 pts or 10 % of its IV
+WING_SANE = (0.6, 2.2)              # a wing's IV against the at-the-money one: outside this it is a bad quote, not a smile
+
+
+def wing_iv(e, side, r=0.0, target=0.25):
+    """z347: (IV, half the bid-ask gap in IV) at a 25 delta on the expiry's out-of-the-money puts or calls. Only contracts
+    with a real market - a bid, and a bid and an ask that imply nearly the same volatility; each delta from its own mid IV
+    on the parity forward; linear between the two contracts that bracket the target. None without such a pair - never a
+    contract that is merely nearest."""
+    F, T, r = e.get("forward"), _exp_T(e), e.get("r", r)
+    typ = "call" if side == "calls" else "put"
+    if not F or F <= 0:
+        return None
+    pts = []
+    for o in e.get(side) or []:
+        K, b, a = o.get("strike"), o.get("bid") or 0, o.get("ask") or 0
+        if not K or b <= 0 or a < b or (K > F * 1.02 if typ == "put" else K < F * 0.98):
+            continue
+        v = _b76_iv(typ, 0.5 * (a + b), F, K, T, r)
+        if not v:
+            continue
+        h = ((_b76_iv(typ, a, F, K, T, r) or 9.0) - (_b76_iv(typ, b, F, K, T, r) or 0.0)) / 2
+        if h > max(WING_HALF, WING_REL * v):
+            continue
+        nd1 = _norm_cdf((math.log(F / K) + 0.5 * v * v * T) / (v * math.sqrt(T)))
+        dl = nd1 if typ == "call" else 1 - nd1
+        if 0.02 <= dl <= 0.62:
+            pts.append((dl, v, h))
+    pts.sort()
+    for (d0, v0, h0), (d1, v1, h1) in zip(pts, pts[1:]):
+        if d0 <= target <= d1 and d1 - d0 <= WING_GAP:
+            w = (target - d0) / (d1 - d0) if d1 > d0 else 0.0
+            return v0 + (v1 - v0) * w, h0 + (h1 - h0) * w
+    return None
+
+
+def skew_25d(d, now=None):
+    """z347: {skew: 25-delta put IV - call IV, err: what the quotes' own bid-ask leaves open, expiry} on the expiry nearest
+    30 days inside SKEW_DTE that has both wings; None when none has."""
+    S, r, (lo, hi) = d.get("spot"), d.get("riskFreeRate") or 0.0, SKEW_DTE
+    exps = [(abs(n - 30), e) for e in _live(d, now) for n in [_dte(e, now)] if lo <= n <= hi]
+    for _, e in sorted(exps, key=lambda x: x[0]):
+        p, c, atm = wing_iv(e, "puts", r), wing_iv(e, "calls", r), _atm_iv(e, S)
+        if p and c and (not atm or all(WING_SANE[0] * atm <= x[0] <= WING_SANE[1] * atm for x in (p, c))):
+            return {"skew": round(p[0] - c[0], 4), "err": round(math.hypot(p[1], c[1]), 4), "expiry": e.get("expiry")}
+    return None
 
 
 def iv_rank(ticker, atm30):
@@ -1129,11 +1305,11 @@ def iv_rank(ticker, atm30):
             "percentile": round(sum(1 for x in hist if x <= atm30) / len(hist) * 100, 1), "low": lo, "high": hi}
 
 
-def unusual_activity(d, top=5):
+def unusual_activity(d, top=5, now=None):
     """Contracts trading far above their open interest (volume >= 500 and
-    volume >= 2x OI) - fresh positioning rather than churn in old contracts."""
+    volume >= 2x OI) - fresh positioning rather than churn in old contracts. z347: not an expiry that is over."""
     out = []
-    for e in d.get("expiries") or []:
+    for e in _live(d, now):
         for side in ("calls", "puts"):
             for o in e.get(side) or []:
                 v, oi = o.get("volume") or 0, o.get("openInterest") or 0
@@ -1152,18 +1328,19 @@ def quote_quality(d):
     return round(clean / len(rows) * 100, 1)
 
 
-def summarize_chain(d):
+def summarize_chain(d, now=None):
     """Nearest-expiry ATM IV, expected move (1 sd to that expiry), put/call
-    open-interest ratio across the file, and max pain for the nearest expiry."""
+    open-interest ratio across the file, and max pain for the nearest expiry. z347: `now` leaves out the expiries that
+    are over and counts days from today (a chain on file from an earlier pass)."""
     S = d.get("spot")
-    exps = d.get("expiries") or []
+    exps = _live(d, now)
     if not S or not exps:
         return None
     e0 = exps[0]
     rows = (e0.get("calls") or []) + (e0.get("puts") or [])
     atm = min(rows, key=lambda r: abs(r["strike"] - S)) if rows else None
     iv = _iv_of(atm) if atm else None
-    dte = max(1, e0.get("dte") or 1)
+    dte = max(1, _dte(e0, now) or 1)
     em = (iv * math.sqrt(dte / 365.0) * 100) if iv else None
     coi = sum(r.get("openInterest") or 0 for e in exps for r in (e.get("calls") or []))
     poi = sum(r.get("openInterest") or 0 for e in exps for r in (e.get("puts") or []))
@@ -1174,20 +1351,22 @@ def summarize_chain(d):
             return (sum(max(0, k - c["strike"]) * (c.get("openInterest") or 0) for c in (e0.get("calls") or [])) +
                     sum(max(0, p["strike"] - k) * (p.get("openInterest") or 0) for p in (e0.get("puts") or [])))
         pain = min(strikes, key=payout)
-    out = {"spot": S, "asOf": d.get("asOf"), "expiries": len(exps), "nearestExpiry": e0.get("expiry"),
+    ses = session_of(d.get("asOf"))
+    out = {"spot": S, "asOf": d.get("asOf"), "session": ses.isoformat() if ses else None, "expiries": len(exps), "nearestExpiry": e0.get("expiry"),
            "atmIv": round(iv, 4) if iv else None, "expectedMovePct": round(em, 2) if em else None,
            "putCallOI": round(poi / coi, 3) if coi else None, "maxPain": pain}
     # z114: the read a trader actually wants
-    e30, e90 = _near_dte(d, 30), _near_dte(d, 90)
+    e30, e90 = _near_dte(d, 30, now), _near_dte(d, 90, now)
     a30 = _atm_iv(e30, S) if e30 else None
     a90 = _atm_iv(e90, S) if e90 else None
     if e30:
-        p25, pd = _iv_at_delta(e30.get("puts") or [], -0.25)
-        c25, cd = _iv_at_delta(e30.get("calls") or [], 0.25)
-        out["skew25"] = round(p25 - c25, 4) if (p25 and c25) else None          # put wing over call wing (+ = downside fear)
-        out["expectedMove30Pct"] = round(a30 * math.sqrt(max(e30.get("dte") or 30, 1) / 365.0) * 100, 2) if a30 else None
+        sk = skew_25d(d, now)
+        out["skew25"] = sk["skew"] if sk else None                              # put wing over call wing (+ = downside fear)
+        if sk:
+            out["skew25Err"], out["skewExpiry"] = sk["err"], sk["expiry"]
+        out["expectedMove30Pct"] = round(a30 * math.sqrt(max(_dte(e30, now) or 30, 1) / 365.0) * 100, 2) if a30 else None
         out["atmIv30"] = round(a30, 4) if a30 else None
-        out["dte30"] = e30.get("dte")
+        out["dte30"] = _dte(e30, now)
     if a30 and a90 and e90 is not e30:
         out["termSlope"] = round(a90 - a30, 4)                                  # + = contango (normal), − = inverted (stress)
     cm = None
@@ -1200,7 +1379,7 @@ def summarize_chain(d):
     q = quote_quality(d)
     if q is not None and q < QQ_MIN:
         out["noQuotes"] = True                                # z208: no live quotes - kept out of every IV read
-    out["unusual"] = unusual_activity(d)
+    out["unusual"] = unusual_activity(d, now=now)
     out["quoteQualityPct"] = quote_quality(d)
     if d.get("ladder"):
         out["ladder"] = d["ladder"]                                              # z196: full / lite
@@ -1464,7 +1643,8 @@ def breadth_stats(items):
             "medianAtmIv30": _rnd(_median([s.get("atmIv30") for s in ss]), 4),
             "invertedShare": _share([s.get("termSlope") for s in ss], lambda x: x < -0.01),
             "medianSkew25": _rnd(_median([s.get("skew25") for s in ss]), 4),
-            "skewHighShare": _share([s.get("skew25") for s in ss], lambda x: x >= 0.06),
+            "skew25N": len(sk),                                  # z347: the names whose quotes give a skew at all
+            "skew6Share": _share([v for _, v in sk], lambda x: x >= 0.06),   # was skewHighShare: a new measure, a new name
             "ivRankHighShare": round(sum(1 for x in ranks if x >= 80) / len(ranks), 4) if len(ranks) >= 30 else None,
             "ivRankN": len(ranks),
             "putCallOI": round(poi / coi, 3) if coi else None,
@@ -1478,9 +1658,9 @@ def _rnd(v, k):
     return round(v, k) if _num(v) else None
 
 
-def chain_oi(d):
-    coi = sum(o.get("openInterest") or 0 for e in d.get("expiries") or [] for o in e.get("calls") or [])
-    poi = sum(o.get("openInterest") or 0 for e in d.get("expiries") or [] for o in e.get("puts") or [])
+def chain_oi(d, now=None):
+    coi = sum(o.get("openInterest") or 0 for e in _live(d, now) for o in e.get("calls") or [])
+    poi = sum(o.get("openInterest") or 0 for e in _live(d, now) for o in e.get("puts") or [])
     return coi, poi
 
 
@@ -1506,7 +1686,7 @@ def build_outputs(have, now=None):
         except Exception:
             continue
         try:
-            s = summarize_chain(d)
+            s = summarize_chain(d, now)
         except Exception:
             s = None
         summ[t] = s
@@ -1518,7 +1698,7 @@ def build_outputs(have, now=None):
         day = str(d.get("asOf") or "")[:10]
         if a and not (s and s.get("noQuotes")):                  # z208: no signal from a chain without live quotes
             sigs[t] = [a["iv"], a["skew"], a["termSlope"], a["ivSignal"], a.get("refDte"), day]
-        coi, poi = chain_oi(d)
+        coi, poi = chain_oi(d, now)
         items.append({"t": t, "ladder": d.get("ladder") or "full", "age": _age_days(d.get("asOf"), now),
                       "app": a, "summ": s, "coi": coi, "poi": poi, "sector": (sectors.get(t) or [None])[0],
                       "noQuotes": bool(s and s.get("noQuotes"))})
@@ -1554,14 +1734,15 @@ def build_outputs(have, now=None):
         hist.append({"d": day, "idx": (app or {}).get("indexIV"), "trend": (app or {}).get("marketTrend"),
                      "br": (br or {}).get("medianAtmIv30"), "inv": (br or {}).get("invertedShare"),
                      "sk": (br or {}).get("medianSkew25"), "ivr": (br or {}).get("ivRankHighShare"),
-                     "pc": (br or {}).get("putCallOI"), "upl": (br or {}).get("unusualPutLedShare"), "n": (br or {}).get("n"), "v": 2})
+                     "pc": (br or {}).get("putCallOI"), "upl": (br or {}).get("unusualPutLedShare"), "n": (br or {}).get("n"), "v": 3})   # v 3: z347's skew
     hist.sort(key=lambda h: h["d"])
     market = {"asOf": _now_iso(), "chains": len(items), "fresh": len(fresh), "noQuotes": no_quotes,
               "ladders": {"full": sum(1 for it in items if it["ladder"] == "full"), "lite": sum(1 for it in items if it["ladder"] == "lite")},
               "appSignal": app, "breadth": br, "sectors": sec, "history": hist[-MARKET_HISTORY_KEEP:],
               "notes": "appSignal = the app's market options read (index ETFs + full-ladder names, chains <= 5 days old); "
                        "breadth / sectors = every fresh chain; invertedShare = 90-day minus 30-day ATM IV below -1 pt; "
-                       "skewHighShare = 25-delta put minus call IV >= 6 pts; ivRankHighShare = IV rank >= 80 (needs 30 names with 20+ days); "
+                       "skew6Share = 25-delta put minus call IV >= 6 pts, among the skew25N names whose quotes give one (z347: contracts with a "
+                       "real market only - it replaces skewHighShare, which read no-bid contracts); ivRankHighShare = IV rank >= 80 (needs 30 names with 20+ days); "
                        "z240: medianTerm / heaviestSkew25 use the same convention as summary.json (skew = 25-delta put minus call, "
                        "+ = puts richer; term = 90-day minus 30-day ATM IV, + = normal); appSignal.avgSkew / avgTermSlope are the bot's "
                        "inputs (ATM put minus call; near minus far, + = backwardation) - a different measure; "
@@ -1660,7 +1841,7 @@ def main(now=None):
     if not universe:
         print("No options universe found (set OPTIONS_TICKERS or add data/options_universe.txt / data/tickers.txt).")
         return 0
-    r = _risk_free_rate()
+    r = load_rates(today)
     os.makedirs(OPTIONS_DIR, exist_ok=True)
     tier = os.environ.get("OPTIONS_TIER", "core").lower()
     pinned_run = bool(os.environ.get("OPTIONS_TICKERS"))
@@ -1704,7 +1885,7 @@ def main(now=None):
                 continue
             order.append(t)
     n_lite = sum(1 for t in order if TIER_OF.get(t) == "lite")
-    print(f"Fetching options for {len(order)} of {len(universe)} tickers ({tier}; {n_lite} lite ladder) · r={r:.3f} · "
+    print(f"Fetching options for {len(order)} of {len(universe)} tickers ({tier}; {n_lite} lite ladder) · r={r.headline:.4f} 3-month ({r.source}{', ' + r.date if r.date else ''}) · "
           f"≤{MAX_EXPIRIES} expiries full / ≤{TAIL_MAX_EXPIRIES} lite · ±{STRIKE_PCT*100:.0f}% strikes · skipped "
           f"{report['skippedFresh']} fresh, {report['skippedNoOptions']} without options (re-checked every {NOOPT_RECHECK_DAYS} d)")
     start = time.time()
@@ -1808,7 +1989,7 @@ def main(now=None):
     have = chain_files()
     _write_json("manifest.json", {"asOf": _now_iso(), "tickers": have, "count": len(have)}, compact=False)
     summ, signals, market = build_outputs(have, now=now)
-    _write_json("summary.json", {"asOf": _now_iso(), "tickers": summ})
+    _write_json("summary.json", {"asOf": _now_iso(), "session": (session_of(now) or today).isoformat(), "tickers": summ})
     _write_json("signals.json", signals)
     _write_json("market.json", market)
     report.update({"asOf": _now_iso(), "seconds": round(time.time() - start), "chainsOnFile": len(have),
